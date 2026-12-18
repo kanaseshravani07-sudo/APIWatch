@@ -1,9 +1,10 @@
 import express from 'express'
 import mongoose from 'mongoose'
 import { z } from 'zod'
-import { Endpoint, MonitoringResult } from './models.js'
+import { Endpoint, MonitoringResult, Incident, Notification } from './models.js'
 import { requireAuth } from './middleware.js'
 import { monitorEndpoint } from './monitor.js'
+import { scheduleEndpoint, removeEndpointSchedule } from './queue.js'
 
 const router = express.Router()
 
@@ -189,6 +190,105 @@ const updateEndpointSchema = endpointSchema.partial().refine(
  *         description: Authentication required
  *       '404':
  *         description: Endpoint not found
+
+ *
+ * /api/endpoints/{id}/check:
+ *   post:
+ *     summary: Run an immediate API health check
+ *     tags: [Monitoring]
+ *     security:
+ *       - cookieAuth: []
+ *     parameters:
+ *       - name: id
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       '200':
+ *         description: Monitoring check completed
+ *       '400':
+ *         description: Invalid endpoint ID
+ *       '401':
+ *         description: Authentication required
+ *       '404':
+ *         description: Endpoint not found
+ *
+ * /api/endpoints/{id}/results:
+ *   get:
+ *     summary: Retrieve monitoring history for an endpoint
+ *     tags: [Monitoring]
+ *     security:
+ *       - cookieAuth: []
+ *     parameters:
+ *       - name: id
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       '200':
+ *         description: Monitoring history retrieved
+ *       '401':
+ *         description: Authentication required
+ *       '404':
+ *         description: Endpoint not found
+ *
+ * /api/endpoints/incidents:
+ *   get:
+ *     summary: List incidents belonging to the logged-in user
+ *     tags: [Incidents]
+ *     security:
+ *       - cookieAuth: []
+ *     responses:
+ *       '200':
+ *         description: Incident list retrieved
+ *       '401':
+ *         description: Authentication required
+ *
+ * /api/endpoints/notifications:
+ *   get:
+ *     summary: Retrieve notification history
+ *     tags: [Notifications]
+ *     security:
+ *       - cookieAuth: []
+ *     responses:
+ *       '200':
+ *         description: Notifications and unread count retrieved
+ *       '401':
+ *         description: Authentication required
+ *   delete:
+ *     summary: Clear all notifications
+ *     tags: [Notifications]
+ *     security:
+ *       - cookieAuth: []
+ *     responses:
+ *       '200':
+ *         description: Notifications deleted
+ *       '401':
+ *         description: Authentication required
+ *
+ * /api/endpoints/notifications/{id}/read:
+ *   patch:
+ *     summary: Mark a notification as read
+ *     tags: [Notifications]
+ *     security:
+ *       - cookieAuth: []
+ *     parameters:
+ *       - name: id
+ *         in: path
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       '200':
+ *         description: Notification marked as read
+ *       '400':
+ *         description: Invalid notification ID
+ *       '401':
+ *         description: Authentication required
+ *       '404':
+ *         description: Notification not found
  */
 
 // CREATE ENDPOINT
@@ -208,6 +308,8 @@ router.post('/', async (req, res) => {
       ...validation.data,
       user: req.userId,
     })
+
+    await scheduleEndpoint(endpoint)
 
     return res.status(201).json({
       success: true,
@@ -326,7 +428,93 @@ router.get('/:id/results', async (req, res) => {
   }
 })
 
+// GET ALL INCIDENTS FOR THE LOGGED-IN USER
+router.get('/incidents', async (req, res) => {
+  try {
+    const endpointIds = await Endpoint.find({
+      user: req.userId,
+    }).distinct('_id')
+
+    const incidents = await Incident.find({
+      endpoint: { $in: endpointIds },
+    })
+      .populate('endpoint', 'name url method')
+      .sort({ updatedAt: -1 })
+      .limit(100)
+
+    return res.status(200).json({
+      success: true,
+      count: incidents.length,
+      incidents,
+    })
+  } catch (error) {
+    console.error('Get incidents error:', error.message)
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to retrieve incidents.',
+    })
+  }
+})
+
 // GET ONE ENDPOINT
+// NOTIFICATION ROUTES
+
+router.get('/notifications', async (req, res) => {
+  const notifications = await Notification.find({ user: req.userId })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .populate('endpoint', 'name url')
+
+  const unreadCount = await Notification.countDocuments({
+    user: req.userId,
+    isRead: false,
+  })
+
+  return res.status(200).json({
+    success: true,
+    count: notifications.length,
+    unreadCount,
+    notifications,
+  })
+})
+
+router.patch('/notifications/:id/read', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid notification ID.',
+    })
+  }
+
+  const notification = await Notification.findOneAndUpdate(
+    { _id: req.params.id, user: req.userId },
+    { $set: { isRead: true } },
+    { new: true }
+  )
+
+  if (!notification) {
+    return res.status(404).json({
+      success: false,
+      message: 'Notification not found.',
+    })
+  }
+
+  return res.status(200).json({
+    success: true,
+    notification,
+  })
+})
+
+router.delete('/notifications', async (req, res) => {
+  const result = await Notification.deleteMany({ user: req.userId })
+
+  return res.status(200).json({
+    success: true,
+    deletedCount: result.deletedCount,
+  })
+})
+
 router.get('/:id', async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -401,6 +589,8 @@ router.patch('/:id', async (req, res) => {
       })
     }
 
+    await scheduleEndpoint(endpoint)
+
     return res.status(200).json({
       success: true,
       message: 'Endpoint updated successfully.',
@@ -437,6 +627,8 @@ router.delete('/:id', async (req, res) => {
         message: 'Endpoint not found.',
       })
     }
+
+    await removeEndpointSchedule(endpoint._id.toString())
 
     return res.status(200).json({
       success: true,

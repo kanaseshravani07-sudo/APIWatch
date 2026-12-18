@@ -20,6 +20,7 @@ import {
   Globe,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { io } from 'socket.io-client'
 import api from './api'
 import {
   Area,
@@ -32,20 +33,6 @@ import {
 } from 'recharts'
 
 
-const incidents = [
-  {
-    title: 'Elevated response time',
-    service: 'Payment Gateway',
-    time: 'Today, 2:42 PM',
-    status: 'Investigating',
-  },
-  {
-    title: 'Connection timeout',
-    service: 'Authentication Service',
-    time: 'Yesterday, 11:20 AM',
-    status: 'Resolved',
-  },
-]
 
 const navigation = [
   { name: 'Overview', icon: LayoutDashboard },
@@ -98,6 +85,13 @@ function StatusBadge({ status }) {
 
 function App() {
   const [backendStatus, setBackendStatus] = useState('Checking...')
+  const [notifications, setNotifications] = useState([])
+  const unreadNotifications = notifications.filter((item) => !item.isRead).length
+  const [notificationPanelOpen, setNotificationPanelOpen] = useState(false)
+
+  const [activePage, setActivePage] = useState('Overview')
+  const [incidentFilter, setIncidentFilter] = useState('All')
+  const [analyticsRange, setAnalyticsRange] = useState('7d')
   const [user, setUser] = useState(null)
   const [authChecking, setAuthChecking] = useState(true)
   const [authMode, setAuthMode] = useState('login')
@@ -116,6 +110,7 @@ function App() {
   const [checkingEndpointId, setCheckingEndpointId] = useState(null)
   const [checkError, setCheckError] = useState('')
   const [monitoringResults, setMonitoringResults] = useState([])
+  const [incidents, setIncidents] = useState([])
   const [historyLoading, setHistoryLoading] = useState(false)
 
   const [endpointModalOpen, setEndpointModalOpen] = useState(false)
@@ -181,6 +176,93 @@ function App() {
     }
   }, [])
 
+  // Load persisted notifications from MongoDB.
+  useEffect(() => {
+    if (!user) {
+      setNotifications([])
+      return
+    }
+
+    let isMounted = true
+
+    const loadNotifications = async () => {
+      try {
+        const response = await api.get('/endpoints/notifications')
+        if (isMounted) {
+          setNotifications(response.data.notifications || [])
+        }
+      } catch (error) {
+        console.error('Unable to load notifications:', error.message)
+      }
+    }
+
+    loadNotifications()
+
+    return () => {
+      isMounted = false
+    }
+  }, [user])
+
+  // Connect to authenticated real-time monitoring updates.
+  useEffect(() => {
+    if (!user) return
+
+    const socket = io('http://localhost:5001', {
+      withCredentials: true,
+      transports: ['websocket'],
+    })
+
+    socket.on('connect', () => {
+      console.log('APIWatch live connection established')
+    })
+
+    socket.on('connect_error', (error) => {
+      console.error('Live connection failed:', error.message)
+    })
+
+    socket.on('monitoring:update', async (event) => {
+      const endpoint = endpoints.find(
+        (item) => String(item._id) === String(event.endpointId)
+      )
+
+      try {
+        const response = await api.get('/endpoints/notifications')
+        setNotifications(response.data.notifications || [])
+      } catch (error) {
+        console.error('Unable to refresh notifications:', error.message)
+      }
+
+      try {
+        const [historyResponse, incidentsResponse] = await Promise.all([
+          api.get(`/endpoints/${event.endpointId}/results`),
+          api.get('/endpoints/incidents'),
+        ])
+
+        const updatedHistory = (historyResponse.data.results || []).map(
+          (result) => ({
+            ...result,
+            endpointName: endpoint?.name || 'Endpoint',
+          })
+        )
+
+        setMonitoringResults((current) => [
+          ...current.filter(
+            (result) => String(result.endpoint) !== String(event.endpointId)
+          ),
+          ...updatedHistory,
+        ].sort((a, b) => new Date(a.checkedAt) - new Date(b.checkedAt)))
+
+        setIncidents(incidentsResponse.data.incidents || [])
+      } catch (error) {
+        console.error('Unable to refresh live monitoring data:', error.message)
+      }
+    })
+
+    return () => {
+      socket.disconnect()
+    }
+  }, [user, endpoints])
+
   // Load the logged-in user's endpoints from MongoDB.
   useEffect(() => {
     if (!user) {
@@ -221,7 +303,7 @@ function App() {
     }
   }, [user])
 
-  // Load real monitoring history for the user's endpoints.
+  // Automatically refresh monitoring history every 15 seconds.
   useEffect(() => {
     if (!user || endpoints.length === 0) {
       setMonitoringResults([])
@@ -229,9 +311,14 @@ function App() {
     }
 
     let isMounted = true
+    let isLoading = false
+    let hasLoaded = false
 
     const loadMonitoringHistory = async () => {
-      setHistoryLoading(true)
+      if (isLoading) return
+      isLoading = true
+
+      if (!hasLoaded) setHistoryLoading(true)
 
       try {
         const histories = await Promise.all(
@@ -257,15 +344,56 @@ function App() {
           )
           setMonitoringResults(combined)
         }
+      } catch (error) {
+        console.error('Unable to refresh monitoring history:', error.message)
       } finally {
+        isLoading = false
+        hasLoaded = true
         if (isMounted) setHistoryLoading(false)
       }
     }
 
     loadMonitoringHistory()
+    const refreshTimer = setInterval(loadMonitoringHistory, 15000)
 
     return () => {
       isMounted = false
+      clearInterval(refreshTimer)
+    }
+  }, [user, endpoints])
+
+  // Automatically refresh incidents every 15 seconds.
+  useEffect(() => {
+    if (!user) {
+      setIncidents([])
+      return
+    }
+
+    let isMounted = true
+    let isLoading = false
+
+    const loadIncidents = async () => {
+      if (isLoading) return
+      isLoading = true
+
+      try {
+        const response = await api.get('/endpoints/incidents')
+        if (isMounted) {
+          setIncidents(response.data.incidents || [])
+        }
+      } catch (error) {
+        console.error('Unable to refresh incidents:', error.message)
+      } finally {
+        isLoading = false
+      }
+    }
+
+    loadIncidents()
+    const refreshTimer = setInterval(loadIncidents, 15000)
+
+    return () => {
+      isMounted = false
+      clearInterval(refreshTimer)
     }
   }, [user, endpoints])
 
@@ -279,10 +407,168 @@ function App() {
     statusCode: result.statusCode,
   }))
 
+  // Apply the selected time range only to Analytics.
+  const analyticsWindowMs = {
+    '24h': 24 * 60 * 60 * 1000,
+    '7d': 7 * 24 * 60 * 60 * 1000,
+    '30d': 30 * 24 * 60 * 60 * 1000,
+  }[analyticsRange]
+
+  const analyticsResults = monitoringResults.filter((result) => {
+    const checkedAt = new Date(result.checkedAt).getTime()
+    return Number.isFinite(checkedAt) &&
+      checkedAt >= Date.now() - analyticsWindowMs
+  })
+
+  const analyticsResponseData = analyticsResults.map((result) => ({
+    time: new Date(result.checkedAt).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    response: result.responseTime,
+    endpointName: result.endpointName,
+    statusCode: result.statusCode,
+  }))
+
   const averageResponseTime = monitoringResults.length
     ? Math.round(
         monitoringResults.reduce((total, result) => total + result.responseTime, 0) /
         monitoringResults.length
+      )
+    : null
+
+  // Calculate response-time percentiles from successful monitoring checks.
+  const successfulResponseTimes = monitoringResults
+    .filter((result) => result.isSuccess && Number.isFinite(result.responseTime))
+    .map((result) => result.responseTime)
+    .sort((a, b) => a - b)
+
+  const calculatePercentile = (values, percentile) => {
+    if (!values.length) return null
+    const index = Math.ceil((percentile / 100) * values.length) - 1
+    return Math.round(values[Math.max(0, index)])
+  }
+
+  const p50ResponseTime = calculatePercentile(successfulResponseTimes, 50)
+  const p95ResponseTime = calculatePercentile(successfulResponseTimes, 95)
+  const p99ResponseTime = calculatePercentile(successfulResponseTimes, 99)
+  const maximumResponseTime = successfulResponseTimes.length
+    ? Math.round(Math.max(...successfulResponseTimes))
+    : null
+
+  const endpointAnalytics = endpoints.map((endpoint) => {
+    const results = monitoringResults.filter(
+      (result) => String(result.endpoint) === String(endpoint._id)
+    )
+    const successful = results.filter((result) => result.isSuccess)
+    const latencies = successful
+      .filter((result) => Number.isFinite(result.responseTime))
+      .map((result) => result.responseTime)
+      .sort((a, b) => a - b)
+
+    return {
+      ...endpoint,
+      totalChecks: results.length,
+      successfulChecks: successful.length,
+      failedChecks: results.length - successful.length,
+      successRate: results.length
+        ? Math.round((successful.length / results.length) * 100)
+        : null,
+      averageResponseTime: latencies.length
+        ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length)
+        : null,
+      p95ResponseTime: calculatePercentile(latencies, 95),
+    }
+  })
+
+  // Date-range-specific Analytics metrics.
+  const analyticsSuccessfulResponseTimes = analyticsResults
+    .filter((result) => result.isSuccess && Number.isFinite(result.responseTime))
+    .map((result) => result.responseTime)
+    .sort((a, b) => a - b)
+
+  const analyticsP50ResponseTime = calculatePercentile(analyticsSuccessfulResponseTimes, 50)
+  const analyticsP95ResponseTime = calculatePercentile(analyticsSuccessfulResponseTimes, 95)
+  const analyticsP99ResponseTime = calculatePercentile(analyticsSuccessfulResponseTimes, 99)
+
+  const analyticsMaximumResponseTime = analyticsSuccessfulResponseTimes.length
+    ? Math.round(Math.max(...analyticsSuccessfulResponseTimes))
+    : null
+
+  const analyticsAverageResponseTime = analyticsSuccessfulResponseTimes.length
+    ? Math.round(
+        analyticsSuccessfulResponseTimes.reduce((sum, value) => sum + value, 0) /
+        analyticsSuccessfulResponseTimes.length
+      )
+    : null
+
+  const analyticsSuccessfulCount = analyticsResults.filter(
+    (result) => result.isSuccess
+  ).length
+
+  const analyticsFailedCount = analyticsResults.length - analyticsSuccessfulCount
+
+  const analyticsEndpointPerformance = endpoints.map((endpoint) => {
+    const results = analyticsResults.filter(
+      (result) => String(result.endpoint) === String(endpoint._id)
+    )
+    const successful = results.filter((result) => result.isSuccess)
+    const latencies = successful
+      .filter((result) => Number.isFinite(result.responseTime))
+      .map((result) => result.responseTime)
+      .sort((a, b) => a - b)
+
+    return {
+      ...endpoint,
+      totalChecks: results.length,
+      successfulChecks: successful.length,
+      failedChecks: results.length - successful.length,
+      successRate: results.length
+        ? Math.round((successful.length / results.length) * 100)
+        : null,
+      averageResponseTime: latencies.length
+        ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length)
+        : null,
+      p95ResponseTime: calculatePercentile(latencies, 95),
+    }
+  })
+
+  // Calculate health using the latest recorded check for each endpoint.
+  const latestResultsByEndpoint = monitoringResults.reduce((latest, result) => {
+    const endpointId = String(result.endpoint)
+    const previous = latest[endpointId]
+
+    if (!previous || new Date(result.checkedAt) > new Date(previous.checkedAt)) {
+      latest[endpointId] = result
+    }
+
+    return latest
+  }, {})
+
+  const operationalEndpoints = endpoints.filter(
+    (endpoint) => latestResultsByEndpoint[String(endpoint._id)]?.isSuccess === true
+  )
+
+  const degradedEndpoints = endpoints.filter(
+    (endpoint) => latestResultsByEndpoint[String(endpoint._id)]?.isSuccess === false
+  )
+
+  const uncheckedEndpoints = endpoints.length -
+    operationalEndpoints.length - degradedEndpoints.length
+
+  const checkedEndpointCount =
+    operationalEndpoints.length + degradedEndpoints.length
+
+  const systemHealthPercentage = checkedEndpointCount
+    ? Math.round(operationalEndpoints.length / checkedEndpointCount * 100)
+    : 0
+
+  const recentSuccessRate = monitoringResults.length
+    ? Math.round(
+        monitoringResults.filter((result) => result.isSuccess).length /
+        monitoringResults.length * 100
       )
     : null
 
@@ -308,6 +594,9 @@ function App() {
           (a, b) => new Date(a.checkedAt) - new Date(b.checkedAt)
         )
       })
+
+      const incidentResponse = await api.get('/endpoints/incidents')
+      setIncidents(incidentResponse.data.incidents || [])
     } catch (error) {
       setCheckError(
         error.response?.data?.message || 'The monitoring check failed.'
@@ -607,8 +896,9 @@ function App() {
               return (
                 <button
                   key={item.name}
+                  onClick={() => setActivePage(item.name)}
                   className={`flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm transition ${
-                    index === 0
+                    activePage === item.name
                       ? 'bg-blue-500/10 font-medium text-blue-400'
                       : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                   }`}
@@ -655,8 +945,8 @@ function App() {
 
         <header className="flex h-20 items-center justify-between border-b border-slate-800 px-5 sm:px-8">
           <div>
-            <p className="text-xs text-slate-500">Workspace / Dashboard</p>
-            <h2 className="mt-1 text-lg font-semibold text-white">Overview</h2>
+            <p className="text-xs text-slate-500">Workspace / {activePage}</p>
+            <h2 className="mt-1 text-lg font-semibold text-white">{activePage}</h2>
           </div>
 
           <div className="flex items-center gap-3">
@@ -678,10 +968,98 @@ function App() {
               <Search size={18} />
             </button>
 
-            <button className="relative rounded-lg border border-slate-700 p-2 text-slate-400 hover:bg-slate-800">
-              <Bell size={18} />
-              <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-blue-500" />
-            </button>
+            <div className="relative">
+              <button
+                onClick={() => setNotificationPanelOpen((open) => !open)}
+                aria-label="Toggle notifications"
+                className="relative rounded-lg border border-slate-700 p-2 text-slate-400 hover:bg-slate-800"
+              >
+                <Bell size={18} />
+                {unreadNotifications > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-blue-600 px-1 text-[10px] font-semibold text-white">
+                    {unreadNotifications > 99 ? '99+' : unreadNotifications}
+                  </span>
+                )}
+              </button>
+
+              {notificationPanelOpen && (
+                <div className="absolute right-0 z-50 mt-3 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl sm:w-96">
+                  <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+                    <h3 className="font-semibold text-white">Notifications</h3>
+                    <button
+                      onClick={async () => {
+                        try {
+                          await api.delete('/endpoints/notifications')
+                          setNotifications([])
+                        } catch (error) {
+                          console.error('Unable to clear notifications:', error.message)
+                        }
+                      }}
+                      className="text-xs text-blue-400 hover:text-blue-300"
+                    >
+                      Clear all
+                    </button>
+                  </div>
+
+                  <div className="max-h-96 overflow-y-auto">
+                    {notifications.length === 0 ? (
+                      <p className="px-4 py-8 text-center text-sm text-slate-500">
+                        No notifications yet. Monitoring updates will appear here.
+                      </p>
+                    ) : (
+                      notifications.map((notification) => (
+                        <div
+                          key={notification._id || notification.id}
+                          onClick={async () => {
+                            if (!notification.isRead && notification._id) {
+                              try {
+                                await api.patch(`/endpoints/notifications/${notification._id}/read`)
+                                setNotifications((current) =>
+                                  current.map((item) =>
+                                    item._id === notification._id
+                                      ? { ...item, isRead: true }
+                                      : item
+                                  )
+                                )
+                              } catch (error) {
+                                console.error('Unable to mark notification as read:', error.message)
+                              }
+                            }
+                          }}
+                          className={`flex gap-3 border-b border-slate-800 px-4 py-3 cursor-pointer ${
+                            notification.isRead ? '' : 'bg-slate-800/40'
+                          }`}
+                        >
+                          {notification.isSuccess ? (
+                            <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-400" />
+                          ) : (
+                            <TriangleAlert size={18} className="mt-0.5 shrink-0 text-rose-400" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium text-white">
+                              {notification.endpoint?.name || notification.endpointName || 'Endpoint'}
+                            </p>
+                            <p className={`mt-1 text-xs ${
+                              notification.isSuccess ? 'text-emerald-400' : 'text-rose-400'
+                            }`}>
+                              {notification.message}
+                            </p>
+                            {Number.isFinite(notification.responseTime) && (
+                              <p className="mt-1 text-xs text-slate-500">
+                                Response: {notification.responseTime} ms
+                              </p>
+                            )}
+                            <p className="mt-1 text-xs text-slate-500">
+                              {new Date(notification.createdAt).toLocaleString()}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
 
             <button
               onClick={() => {
@@ -698,6 +1076,8 @@ function App() {
 
         <div className="space-y-7 p-5 sm:p-8">
 
+          {activePage === 'Overview' ? (
+          <>
           <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
             <div>
               <h2 className="text-2xl font-semibold text-white">
@@ -710,19 +1090,19 @@ function App() {
 
             <div className="flex items-center gap-2 text-xs text-slate-400">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              Sample dashboard data
+              Database-backed data
               <span className="text-slate-600">•</span>
-              Last 24 hours
+              Recent checks
             </div>
           </section>
 
           <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <MetricCard
-              title="Overall uptime"
-              value="99.94%"
-              change="+0.12%"
+              title="Recent check success"
+              value={recentSuccessRate === null ? '—' : `${recentSuccessRate}%`}
+              change={`${monitoringResults.length} recorded checks`}
               icon={ShieldCheck}
-              positive
+              positive={recentSuccessRate !== null && recentSuccessRate >= 95}
             />
 
             <MetricCard
@@ -743,10 +1123,10 @@ function App() {
 
             <MetricCard
               title="Active incidents"
-              value="1"
-              change="1 investigating"
+              value={String(incidents.filter((incident) => incident.status === 'open').length)}
+              change={incidents.length ? `${incidents.filter((incident) => incident.status === 'open').length} ongoing` : 'No incidents recorded'}
               icon={TriangleAlert}
-              positive={false}
+              positive={incidents.every((incident) => incident.status !== 'open')}
             />
           </section>
 
@@ -757,12 +1137,12 @@ function App() {
                 <div>
                   <h3 className="font-semibold text-white">Response time</h3>
                   <p className="mt-1 text-xs text-slate-500">
-                    Response times from recorded monitoring checks
+                    Response times from recent recorded checks
                   </p>
                 </div>
 
                 <span className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300">
-                  Last 24 hours <ChevronDown size={13} className="ml-2 inline" />
+                  Recent checks <ChevronDown size={13} className="ml-2 inline" />
                 </span>
               </div>
 
@@ -832,11 +1212,16 @@ function App() {
               </p>
 
               <div className="mt-8 flex flex-col items-center">
-                <div className="relative flex h-40 w-40 items-center justify-center rounded-full border-[12px] border-emerald-400/20">
-                  <div className="absolute inset-[-12px] rounded-full border-[12px] border-emerald-400 border-r-transparent border-b-transparent rotate-45" />
-
-                  <div className="text-center">
-                    <p className="text-3xl font-bold text-white">92%</p>
+                <div
+                  className="flex h-40 w-40 items-center justify-center rounded-full p-3"
+                  style={{
+                    background: `conic-gradient(#34d399 ${systemHealthPercentage}%, rgba(52,211,153,0.15) 0)`,
+                  }}
+                >
+                  <div className="flex h-full w-full flex-col items-center justify-center rounded-full bg-slate-900">
+                    <p className="text-3xl font-bold text-white">
+                      {checkedEndpointCount ? `${systemHealthPercentage}%` : '—'}
+                    </p>
                     <p className="text-xs text-slate-500">Operational</p>
                   </div>
                 </div>
@@ -845,17 +1230,17 @@ function App() {
               <div className="mt-8 space-y-4">
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-400">Operational</span>
-                  <span className="text-white">11 endpoints</span>
+                  <span className="text-emerald-400">{operationalEndpoints.length} endpoints</span>
                 </div>
 
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-400">Degraded</span>
-                  <span className="text-amber-400">1 endpoint</span>
+                  <span className="text-amber-400">{degradedEndpoints.length} endpoints</span>
                 </div>
 
                 <div className="flex items-center justify-between text-sm">
-                  <span className="text-slate-400">Offline</span>
-                  <span className="text-white">0 endpoints</span>
+                  <span className="text-slate-400">Awaiting first check</span>
+                  <span className="text-white">{uncheckedEndpoints} endpoints</span>
                 </div>
               </div>
             </div>
@@ -870,7 +1255,7 @@ function App() {
                 </p>
               </div>
 
-              <button className="text-sm font-medium text-blue-400 hover:text-blue-300">
+              <button onClick={() => setActivePage("Endpoints")} className="text-sm font-medium text-blue-400 hover:text-blue-300">
                 View all endpoints →
               </button>
             </div>
@@ -971,7 +1356,7 @@ function App() {
                 </p>
               </div>
 
-              <button className="text-sm text-blue-400 hover:text-blue-300">
+              <button onClick={() => { setActivePage("Incidents"); setIncidentFilter("All") }} className="text-sm text-blue-400 hover:text-blue-300">
                 View all →
               </button>
             </div>
@@ -980,27 +1365,471 @@ function App() {
               <p className="px-5 py-3 text-sm text-rose-400">{checkError}</p>
             )}
             <div className="divide-y divide-slate-800">
-              {incidents.map((incident) => (
-                <div key={incident.title} className="flex flex-wrap items-center justify-between gap-3 p-5">
-                  <div className="flex items-start gap-3">
-                    {incident.status === 'Resolved'
-                      ? <CheckCircle2 size={19} className="mt-0.5 text-emerald-400" />
-                      : <XCircle size={19} className="mt-0.5 text-amber-400" />
-                    }
+              {incidents.length === 0 ? (
+                <p className="p-5 text-sm text-slate-500">No incidents recorded yet. Your endpoints are being monitored.</p>
+              ) : (
+                incidents.map((incident) => {
+                  const resolved = incident.status === 'resolved'
+                  const incidentTitle = incident.latestError || (
+                    incident.latestStatusCode
+                      ? `HTTP ${incident.latestStatusCode}`
+                      : 'Monitoring check failed'
+                  )
+                  const incidentTime = new Date(
+                    incident.updatedAt || incident.startedAt
+                  ).toLocaleString()
 
-                    <div>
-                      <p className="text-sm font-medium text-white">{incident.title}</p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {incident.service} · {incident.time}
+                  return (
+                    <div key={incident._id} className="flex flex-wrap items-center justify-between gap-3 p-5">
+                      <div className="flex items-start gap-3">
+                        {resolved
+                          ? <CheckCircle2 size={19} className="mt-0.5 text-emerald-400" />
+                          : <XCircle size={19} className="mt-0.5 text-amber-400" />
+                        }
+
+                        <div>
+                          <p className="text-sm font-medium text-white">{incidentTitle}</p>
+                          <p className="mt-1 text-xs text-slate-500">
+                            {incident.endpoint?.name || 'Unknown endpoint'} · {incidentTime} · {incident.failureCount} failures
+                          </p>
+                        </div>
+                      </div>
+
+                      <StatusBadge status={resolved ? 'Resolved' : 'Investigating'} />
+                    </div>
+                  )
+                })
+              )}
+            </div>
+          </section>
+
+          </>
+          ) : activePage === 'Incidents' ? (
+            <section className="space-y-6">
+              <div>
+                <h3 className="text-2xl font-semibold text-white">Incident management</h3>
+                <p className="mt-1 text-sm text-slate-400">
+                  Review API failures and track resolved incidents from your monitoring history.
+                </p>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <MetricCard
+                  title="Total incidents"
+                  value={String(incidents.length)}
+                  change="Recorded incidents"
+                  icon={TriangleAlert}
+                  positive
+                />
+                <MetricCard
+                  title="Open incidents"
+                  value={String(incidents.filter((item) => item.status === 'open').length)}
+                  change="Require attention"
+                  icon={XCircle}
+                  positive={incidents.every((item) => item.status !== 'open')}
+                />
+                <MetricCard
+                  title="Resolved incidents"
+                  value={String(incidents.filter((item) => item.status === 'resolved').length)}
+                  change="Successfully recovered"
+                  icon={CheckCircle2}
+                  positive
+                />
+              </div>
+
+              <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#0b1220]">
+                <div className="flex flex-col gap-4 border-b border-slate-800 p-5 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h3 className="font-semibold text-white">Incident history</h3>
+                    <p className="mt-1 text-xs text-slate-500">Latest incidents from your database</p>
+                  </div>
+                  <div className="flex gap-2">
+                    {['All', 'Open', 'Resolved'].map((filter) => (
+                      <button
+                        key={filter}
+                        onClick={() => setIncidentFilter(filter)}
+                        className={`rounded-lg px-3 py-2 text-xs font-medium transition ${
+                          incidentFilter === filter
+                            ? 'bg-blue-500/15 text-blue-400'
+                            : 'bg-slate-800 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {filter}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="divide-y divide-slate-800">
+                  {historyLoading ? (
+                    <p className="p-8 text-center text-sm text-slate-400">Loading incidents...</p>
+                  ) : incidents.filter((incident) =>
+                    incidentFilter === 'All' ||
+                    incident.status === incidentFilter.toLowerCase()
+                  ).length === 0 ? (
+                    <div className="p-10 text-center">
+                      <CheckCircle2 size={30} className="mx-auto text-emerald-400" />
+                      <p className="mt-3 font-medium text-white">No incidents found</p>
+                      <p className="mt-1 text-sm text-slate-500">
+                        {incidentFilter === 'All'
+                          ? 'Your monitoring history has no recorded incidents yet.'
+                          : `There are no ${incidentFilter.toLowerCase()} incidents.`}
                       </p>
+                    </div>
+                  ) : (
+                    incidents
+                      .filter((incident) =>
+                        incidentFilter === 'All' ||
+                        incident.status === incidentFilter.toLowerCase()
+                      )
+                      .map((incident) => {
+                        const resolved = incident.status === 'resolved'
+                        const dateText = (value) => value
+                          ? new Date(value).toLocaleString()
+                          : 'Not available'
+
+                        return (
+                          <div key={incident._id} className="space-y-3 p-5">
+                            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                              <div className="flex items-start gap-3">
+                                {resolved
+                                  ? <CheckCircle2 size={20} className="mt-0.5 text-emerald-400" />
+                                  : <TriangleAlert size={20} className="mt-0.5 text-amber-400" />}
+                                <div>
+                                  <h4 className="font-medium text-white">
+                                    {incident.latestError || (
+                                      incident.latestStatusCode
+                                        ? `HTTP ${incident.latestStatusCode}`
+                                        : 'API check failed'
+                                    )}
+                                  </h4>
+                                  <p className="mt-1 text-sm text-slate-400">
+                                    {incident.endpoint?.name || 'Unknown endpoint'}
+                                  </p>
+                                </div>
+                              </div>
+                              <StatusBadge status={resolved ? 'Resolved' : 'Investigating'} />
+                            </div>
+
+                            <div className="grid gap-3 text-xs sm:grid-cols-3">
+                              <div>
+                                <p className="text-slate-500">Failures</p>
+                                <p className="mt-1 font-medium text-white">{incident.failureCount}</p>
+                              </div>
+                              <div>
+                                <p className="text-slate-500">Started</p>
+                                <p className="mt-1 text-slate-300">{dateText(incident.startedAt)}</p>
+                              </div>
+                              <div>
+                                <p className="text-slate-500">Last failure</p>
+                                <p className="mt-1 text-slate-300">{dateText(incident.lastFailureAt)}</p>
+                              </div>
+                            </div>
+
+                            {resolved && incident.resolvedAt && (
+                              <p className="text-xs text-emerald-400">
+                                Resolved: {dateText(incident.resolvedAt)}
+                              </p>
+                            )}
+                            {incident.latestStatusCode && (
+                              <p className="text-xs text-slate-500">
+                                Latest HTTP status: {incident.latestStatusCode}
+                              </p>
+                            )}
+                          </div>
+                        )
+                      })
+                  )}
+                </div>
+              </div>
+            </section>
+          ) : activePage === 'Analytics' ? (
+            <section className="space-y-6">
+              <div>
+                <h3 className="text-2xl font-semibold text-white">Performance analytics</h3>
+                <p className="mt-1 text-sm text-slate-400">
+                  Response-time percentiles and reliability metrics from recorded monitoring checks.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="mr-2 text-xs text-slate-500">Time range:</span>
+                {[
+                  { value: '24h', label: 'Last 24 hours' },
+                  { value: '7d', label: 'Last 7 days' },
+                  { value: '30d', label: 'Last 30 days' },
+                ].map((option) => (
+                  <button
+                    key={option.value}
+                    onClick={() => setAnalyticsRange(option.value)}
+                    className={`rounded-lg border px-3 py-2 text-sm transition ${
+                      analyticsRange === option.value
+                        ? 'border-blue-500 bg-blue-500/10 text-blue-300'
+                        : 'border-slate-700 text-slate-400 hover:bg-slate-800'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+
+              {historyLoading ? (
+                <p className="rounded-xl border border-slate-800 bg-slate-900/70 p-8 text-center text-sm text-slate-400">
+                  Loading analytics...
+                </p>
+              ) : (
+                <>
+                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                    <MetricCard title="P50 latency" value={analyticsP50ResponseTime === null ? '—' : `${analyticsP50ResponseTime} ms`} change="Median successful response" icon={Activity} positive />
+                    <MetricCard title="P95 latency" value={analyticsP95ResponseTime === null ? '—' : `${analyticsP95ResponseTime} ms`} change="95th percentile" icon={Zap} positive />
+                    <MetricCard title="P99 latency" value={analyticsP99ResponseTime === null ? '—' : `${analyticsP99ResponseTime} ms`} change="99th percentile" icon={Clock3} positive />
+                    <MetricCard title="Maximum latency" value={analyticsMaximumResponseTime === null ? '—' : `${analyticsMaximumResponseTime} ms`} change="Slowest successful check" icon={ArrowUpRight} positive />
+                  </div>
+
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <MetricCard
+                      title="Average response"
+                      value={analyticsAverageResponseTime === null ? '—' : `${analyticsAverageResponseTime} ms`}
+                      change="Selected date range"
+                      icon={Activity}
+                      positive
+                    />
+                    <MetricCard
+                      title="Successful checks"
+                      value={String(analyticsSuccessfulCount)}
+                      change={`${analyticsResults.length} total recorded checks`}
+                      icon={CheckCircle2}
+                      positive
+                    />
+                    <MetricCard
+                      title="Failed checks"
+                      value={String(analyticsFailedCount)}
+                      change="Selected date range"
+                      icon={XCircle}
+                      positive={analyticsFailedCount === 0}
+                    />
+                  </div>
+
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+                    <h3 className="font-semibold text-white">Response-time trend</h3>
+                    <p className="mt-1 text-xs text-slate-500">Recorded response times across monitored endpoints</p>
+                    <div className="mt-6 h-72 w-full">
+                      {analyticsResponseData.length ? (
+                        <ResponsiveContainer width="100%" height="100%">
+                          <AreaChart data={analyticsResponseData}>
+                            <defs>
+                              <linearGradient id="analyticsResponseGradient" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0%" stopColor="#3b82f6" stopOpacity={0.3} />
+                                <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" vertical={false} />
+                            <XAxis dataKey="time" stroke="#64748b" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} />
+                            <YAxis stroke="#64748b" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} unit=" ms" />
+                            <Tooltip contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: '8px', color: '#fff' }} />
+                            <Area type="monotone" dataKey="response" stroke="#3b82f6" strokeWidth={2} fill="url(#analyticsResponseGradient)" />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      ) : (
+                        <div className="flex h-full items-center justify-center text-sm text-slate-500">
+                          No monitoring history available yet.
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <StatusBadge status={incident.status} />
+                  <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/70">
+                    <div className="border-b border-slate-800 p-5">
+                      <h3 className="font-semibold text-white">Endpoint performance</h3>
+                      <p className="mt-1 text-xs text-slate-500">Reliability and latency by monitored endpoint</p>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[700px] text-left text-sm">
+                        <thead className="bg-slate-950/40 text-xs uppercase text-slate-500">
+                          <tr>
+                            <th className="px-5 py-4 font-medium">Endpoint</th>
+                            <th className="px-5 py-4 font-medium">Checks</th>
+                            <th className="px-5 py-4 font-medium">Success rate</th>
+                            <th className="px-5 py-4 font-medium">Avg. latency</th>
+                            <th className="px-5 py-4 font-medium">P95 latency</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800">
+                          {analyticsEndpointPerformance.length ? analyticsEndpointPerformance.map((endpoint) => (
+                            <tr key={endpoint._id}>
+                              <td className="px-5 py-4">
+                                <p className="font-medium text-white">{endpoint.name}</p>
+                                <p className="mt-1 max-w-xs truncate text-xs text-slate-500">{endpoint.url}</p>
+                              </td>
+                              <td className="px-5 py-4 text-slate-300">{endpoint.totalChecks}</td>
+                              <td className="px-5 py-4">
+                                <span className={endpoint.successRate !== null && endpoint.successRate >= 95 ? 'text-emerald-400' : 'text-amber-400'}>
+                                  {endpoint.successRate === null ? '—' : `${endpoint.successRate}%`}
+                                </span>
+                              </td>
+                              <td className="px-5 py-4 text-slate-300">
+                                {endpoint.analyticsAverageResponseTime === null ? '—' : `${endpoint.analyticsAverageResponseTime} ms`}
+                              </td>
+                              <td className="px-5 py-4 text-slate-300">
+                                {endpoint.analyticsP95ResponseTime === null ? '—' : `${endpoint.analyticsP95ResponseTime} ms`}
+                              </td>
+                            </tr>
+                          )) : (
+                            <tr>
+                              <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                                No endpoints registered yet.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+          ) : activePage === 'Endpoints' ? (
+            <section className="space-y-6">
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h3 className="text-2xl font-semibold text-white">Endpoint management</h3>
+                  <p className="mt-1 text-sm text-slate-400">
+                    Register, monitor, pause, and manage your APIs.
+                  </p>
                 </div>
-              ))}
-            </div>
-          </section>
+                <button
+                  onClick={() => {
+                    setEndpointModalOpen(true)
+                    setEndpointFormError('')
+                  }}
+                  className="flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-500"
+                >
+                  <Plus size={16} /> Add endpoint
+                </button>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-3">
+                <MetricCard
+                  title="Total endpoints"
+                  value={String(endpoints.length)}
+                  change="Registered APIs"
+                  icon={Server}
+                  positive
+                />
+                <MetricCard
+                  title="Active endpoints"
+                  value={String(endpoints.filter((item) => item.isActive).length)}
+                  change="Currently scheduled"
+                  icon={CheckCircle2}
+                  positive
+                />
+                <MetricCard
+                  title="Paused endpoints"
+                  value={String(endpoints.filter((item) => !item.isActive).length)}
+                  change="Monitoring paused"
+                  icon={Clock3}
+                  positive
+                />
+              </div>
+
+              {checkError && (
+                <p className="rounded-lg border border-rose-500/20 bg-rose-500/10 p-3 text-sm text-rose-300">
+                  {checkError}
+                </p>
+              )}
+
+              <div className="overflow-hidden rounded-xl border border-slate-800 bg-[#0b1220]">
+                <div className="border-b border-slate-800 p-5">
+                  <h3 className="font-semibold text-white">All monitored endpoints</h3>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Endpoint configuration and monitoring controls
+                  </p>
+                </div>
+
+                {endpointsLoading ? (
+                  <p className="p-8 text-center text-sm text-slate-400">Loading endpoints...</p>
+                ) : endpointsError ? (
+                  <p className="p-8 text-center text-sm text-rose-400">{endpointsError}</p>
+                ) : endpoints.length === 0 ? (
+                  <div className="p-10 text-center">
+                    <Server size={30} className="mx-auto text-slate-500" />
+                    <p className="mt-3 font-medium text-white">No endpoints registered</p>
+                    <p className="mt-1 text-sm text-slate-500">
+                      Add your first API endpoint to start monitoring.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800">
+                    {endpoints.map((endpoint) => (
+                      <div key={endpoint._id} className="space-y-4 p-5 hover:bg-slate-800/20">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h4 className="font-semibold text-white">{endpoint.name}</h4>
+                              <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                                endpoint.isActive
+                                  ? 'bg-emerald-400/10 text-emerald-400'
+                                  : 'bg-slate-700 text-slate-300'
+                              }`}>
+                                {endpoint.isActive ? 'Active' : 'Paused'}
+                              </span>
+                            </div>
+                            <p className="mt-2 break-all text-sm text-slate-400">{endpoint.url}</p>
+                          </div>
+                          <span className="w-fit rounded-md bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-300">
+                            {endpoint.method}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <p className="text-xs text-slate-500">
+                            Check interval: Every {endpoint.interval} seconds
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleCheckNow(endpoint)}
+                              disabled={checkingEndpointId === endpoint._id}
+                              className="rounded-md border border-blue-500/30 px-3 py-2 text-xs font-medium text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
+                            >
+                              {checkingEndpointId === endpoint._id ? 'Checking...' : 'Check Now'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleEndpoint(endpoint)}
+                              className="rounded-md border border-slate-600 px-3 py-2 text-xs text-slate-300 hover:bg-slate-700"
+                            >
+                              {endpoint.isActive ? 'Pause' : 'Resume'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteEndpoint(endpoint)}
+                              className="rounded-md border border-rose-500/30 px-3 py-2 text-xs text-rose-400 hover:bg-rose-500/10"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          ) : (
+            <section className="rounded-xl border border-slate-800 bg-[#0b1220] p-8">
+              <h3 className="text-xl font-semibold text-white">{activePage}</h3>
+              <p className="mt-2 text-sm text-slate-400">
+                This workspace section is coming soon.
+              </p>
+              <button
+                onClick={() => setActivePage('Overview')}
+                className="mt-5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500"
+              >
+                Back to Overview
+              </button>
+            </section>
+          )}
 
           {endpointModalOpen && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">

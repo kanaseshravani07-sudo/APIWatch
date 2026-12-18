@@ -1,4 +1,7 @@
 import express from 'express'
+import { createServer } from 'node:http'
+import { Server as SocketIOServer } from 'socket.io'
+import jwt from 'jsonwebtoken'
 import mongoose from 'mongoose'
 import cors from 'cors'
 import dotenv from 'dotenv'
@@ -7,12 +10,67 @@ import cookieParser from 'cookie-parser'
 import { rateLimit } from 'express-rate-limit'
 import authRoutes from './routes.js'
 import endpointRoutes from './endpoints.js'
+import { Endpoint } from './models.js'
+import { scheduleEndpoint } from './queue.js'
+import { redisConnection } from './config.js'
 import swaggerUi from 'swagger-ui-express'
 import swaggerJsdoc from 'swagger-jsdoc'
 
 dotenv.config()
 
 const app = express()
+const httpServer = createServer(app)
+
+const io = new SocketIOServer(httpServer, {
+  cors: {
+    origin: process.env.FRONTEND_URL,
+    credentials: true,
+  },
+})
+
+io.use((socket, next) => {
+  try {
+    cookieParser()(socket.request, {}, (error) => {
+      if (error) return next(new Error('Invalid authentication cookie'))
+
+      const token = socket.request.cookies?.apiwatch_token
+
+      if (!token) return next(new Error('Authentication required'))
+
+      try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET)
+        socket.data.userId = decoded.userId
+        next()
+      } catch {
+        next(new Error('Invalid or expired session'))
+      }
+    })
+  } catch {
+    next(new Error('Invalid or expired session'))
+  }
+})
+
+io.on('connection', (socket) => {
+  socket.join(`user:${socket.data.userId}`)
+  console.log(`Authenticated Socket.IO client connected`)
+})
+
+// Receive monitoring events from both the API and background worker.
+const monitoringSubscriber = redisConnection.duplicate()
+
+monitoringSubscriber.on('message', (channel, message) => {
+  if (channel !== 'apiwatch:monitoring-events') return
+
+  try {
+    const event = JSON.parse(message)
+    io.to(`user:${event.userId}`).emit('monitoring:update', event)
+  } catch (error) {
+    console.error('Invalid monitoring event:', error.message)
+  }
+})
+
+monitoringSubscriber.subscribe('apiwatch:monitoring-events')
+
 
 // Swagger / OpenAPI documentation
 const swaggerOptions = {
@@ -56,13 +114,24 @@ app.use(cors({
 app.use(express.json({ limit: '10kb' }))
 app.use(cookieParser())
 
-// API rate limiting
+// General API rate limiting.
 app.use(rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 100,
+  limit: 1000,
   standardHeaders: 'draft-8',
   legacyHeaders: false,
 }))
+
+// Stricter protection against login and registration abuse.
+const authRateLimit = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+})
+
+app.use('/api/auth/login', authRateLimit)
+app.use('/api/auth/register', authRateLimit)
 
 // Interactive API documentation
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpecification))
@@ -95,9 +164,14 @@ const startServer = async () => {
 
     console.log('MongoDB connected successfully')
 
+    const activeEndpoints = await Endpoint.find({ isActive: true })
+    await Promise.all(activeEndpoints.map(scheduleEndpoint))
+    console.log(`Restored schedules for ${activeEndpoints.length} active endpoints`)
+
+
     const PORT = process.env.PORT || 5001
 
-    app.listen(PORT, () => {
+    httpServer.listen(PORT, () => {
       console.log(`APIWatch server running on port ${PORT}`)
     })
   } catch (error) {

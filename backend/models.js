@@ -111,9 +111,106 @@ const monitoringResultSchema = new mongoose.Schema(
   { timestamps: false }
 )
 
+// INCIDENT MODEL
+const incidentSchema = new mongoose.Schema(
+  {
+    endpoint: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Endpoint',
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ['open', 'resolved'],
+      default: 'open',
+    },
+    failureCount: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+    latestError: {
+      type: String,
+      default: null,
+    },
+    latestStatusCode: {
+      type: Number,
+      default: null,
+    },
+    startedAt: {
+      type: Date,
+      default: Date.now,
+    },
+    lastFailureAt: {
+      type: Date,
+      default: Date.now,
+    },
+    resolvedAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  { timestamps: true }
+)
+
+// Only one open incident is allowed per endpoint.
+incidentSchema.index(
+  { endpoint: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: 'open' },
+  }
+)
+
 export const User = mongoose.model('User', userSchema)
 export const Endpoint = mongoose.model('Endpoint', endpointSchema)
 export const MonitoringResult = mongoose.model(
   'MonitoringResult',
   monitoringResultSchema
 )
+
+export const Incident = mongoose.model('Incident', incidentSchema)
+
+// NOTIFICATION MODEL
+const notificationSchema = new mongoose.Schema(
+  {
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+      index: true,
+    },
+    endpoint: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Endpoint',
+      required: true,
+    },
+    isSuccess: {
+      type: Boolean,
+      required: true,
+    },
+    message: {
+      type: String,
+      required: true,
+      maxlength: 200,
+    },
+    responseTime: {
+      type: Number,
+      min: 0,
+    },
+    checkedAt: {
+      type: Date,
+      default: Date.now,
+    },
+    isRead: {
+      type: Boolean,
+      default: false,
+    },
+  },
+  { timestamps: true }
+)
+
+notificationSchema.index({ user: 1, createdAt: -1 })
+
+
+export const Notification = mongoose.model('Notification', notificationSchema)
