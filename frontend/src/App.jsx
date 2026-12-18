@@ -31,50 +31,6 @@ import {
   YAxis,
 } from 'recharts'
 
-const responseData = [
-  { time: '09:00', response: 142 },
-  { time: '10:00', response: 158 },
-  { time: '11:00', response: 135 },
-  { time: '12:00', response: 180 },
-  { time: '13:00', response: 165 },
-  { time: '14:00', response: 210 },
-  { time: '15:00', response: 172 },
-  { time: '16:00', response: 148 },
-  { time: '17:00', response: 160 },
-  { time: '18:00', response: 132 },
-  { time: '19:00', response: 155 },
-]
-
-const endpoints = [
-  {
-    name: 'Production API',
-    url: 'api.example.com/v1',
-    status: 'Operational',
-    uptime: '99.99%',
-    response: '142 ms',
-  },
-  {
-    name: 'Authentication Service',
-    url: 'auth.example.com',
-    status: 'Operational',
-    uptime: '99.95%',
-    response: '186 ms',
-  },
-  {
-    name: 'Payment Gateway',
-    url: 'payments.example.com',
-    status: 'Degraded',
-    uptime: '98.42%',
-    response: '824 ms',
-  },
-  {
-    name: 'User Service',
-    url: 'users.example.com',
-    status: 'Operational',
-    uptime: '99.98%',
-    response: '119 ms',
-  },
-]
 
 const incidents = [
   {
@@ -153,6 +109,28 @@ function App() {
   const [authError, setAuthError] = useState('')
   const [authLoading, setAuthLoading] = useState(false)
 
+  // Real endpoint records loaded from the backend.
+  const [endpoints, setEndpoints] = useState([])
+  const [endpointsLoading, setEndpointsLoading] = useState(false)
+  const [endpointsError, setEndpointsError] = useState('')
+  const [checkingEndpointId, setCheckingEndpointId] = useState(null)
+  const [checkError, setCheckError] = useState('')
+  const [monitoringResults, setMonitoringResults] = useState([])
+  const [historyLoading, setHistoryLoading] = useState(false)
+
+  const [endpointModalOpen, setEndpointModalOpen] = useState(false)
+  const [endpointFormLoading, setEndpointFormLoading] = useState(false)
+  const [endpointFormError, setEndpointFormError] = useState('')
+  const [endpointForm, setEndpointForm] = useState({
+    name: '',
+    url: '',
+    method: 'GET',
+    interval: 60,
+    isActive: true,
+  })
+
+
+
   useEffect(() => {
     let isMounted = true
 
@@ -202,6 +180,209 @@ function App() {
       isMounted = false
     }
   }, [])
+
+  // Load the logged-in user's endpoints from MongoDB.
+  useEffect(() => {
+    if (!user) {
+      setEndpoints([])
+      return
+    }
+
+    let isMounted = true
+
+    const loadEndpoints = async () => {
+      setEndpointsLoading(true)
+      setEndpointsError('')
+
+      try {
+        const response = await api.get('/endpoints')
+
+        if (isMounted) {
+          setEndpoints(response.data.endpoints)
+        }
+      } catch (error) {
+        if (isMounted) {
+          setEndpointsError(
+            error.response?.data?.message ||
+            'Unable to load your endpoints.'
+          )
+        }
+      } finally {
+        if (isMounted) {
+          setEndpointsLoading(false)
+        }
+      }
+    }
+
+    loadEndpoints()
+
+    return () => {
+      isMounted = false
+    }
+  }, [user])
+
+  // Load real monitoring history for the user's endpoints.
+  useEffect(() => {
+    if (!user || endpoints.length === 0) {
+      setMonitoringResults([])
+      return
+    }
+
+    let isMounted = true
+
+    const loadMonitoringHistory = async () => {
+      setHistoryLoading(true)
+
+      try {
+        const histories = await Promise.all(
+          endpoints.map(async (endpoint) => {
+            try {
+              const response = await api.get(
+                `/endpoints/${endpoint._id}/results`
+              )
+
+              return response.data.results.map((result) => ({
+                ...result,
+                endpointName: endpoint.name,
+              }))
+            } catch {
+              return []
+            }
+          })
+        )
+
+        if (isMounted) {
+          const combined = histories.flat().sort(
+            (a, b) => new Date(a.checkedAt) - new Date(b.checkedAt)
+          )
+          setMonitoringResults(combined)
+        }
+      } finally {
+        if (isMounted) setHistoryLoading(false)
+      }
+    }
+
+    loadMonitoringHistory()
+
+    return () => {
+      isMounted = false
+    }
+  }, [user, endpoints])
+
+  const responseData = monitoringResults.map((result) => ({
+    time: new Date(result.checkedAt).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    }),
+    response: result.responseTime,
+    endpointName: result.endpointName,
+    statusCode: result.statusCode,
+  }))
+
+  const averageResponseTime = monitoringResults.length
+    ? Math.round(
+        monitoringResults.reduce((total, result) => total + result.responseTime, 0) /
+        monitoringResults.length
+      )
+    : null
+
+  const handleCheckNow = async (endpoint) => {
+    setCheckingEndpointId(endpoint._id)
+    setCheckError('')
+
+    try {
+      await api.post(`/endpoints/${endpoint._id}/check`)
+
+      const response = await api.get(`/endpoints/${endpoint._id}/results`)
+      const updatedResults = response.data.results.map((result) => ({
+        ...result,
+        endpointName: endpoint.name,
+      }))
+
+      setMonitoringResults((current) => {
+        const otherResults = current.filter(
+          (result) => result.endpoint !== endpoint._id
+        )
+
+        return [...otherResults, ...updatedResults].sort(
+          (a, b) => new Date(a.checkedAt) - new Date(b.checkedAt)
+        )
+      })
+    } catch (error) {
+      setCheckError(
+        error.response?.data?.message || 'The monitoring check failed.'
+      )
+    } finally {
+      setCheckingEndpointId(null)
+    }
+  }
+
+  const handleToggleEndpoint = async (endpoint) => {
+    try {
+      const response = await api.patch(`/endpoints/${endpoint._id}`, {
+        isActive: !endpoint.isActive,
+      })
+
+      setEndpoints((current) =>
+        current.map((item) =>
+          item._id === endpoint._id ? response.data.endpoint : item
+        )
+      )
+    } catch (error) {
+      setCheckError(
+        error.response?.data?.message || 'Unable to update endpoint status.'
+      )
+    }
+  }
+
+  const handleDeleteEndpoint = async (endpoint) => {
+    if (!window.confirm(`Delete "${endpoint.name}"? This cannot be undone.`)) {
+      return
+    }
+
+    try {
+      await api.delete(`/endpoints/${endpoint._id}`)
+      setEndpoints((current) =>
+        current.filter((item) => item._id !== endpoint._id)
+      )
+      setMonitoringResults((current) =>
+        current.filter((result) => result.endpoint !== endpoint._id)
+      )
+    } catch (error) {
+      setCheckError(
+        error.response?.data?.message || 'Unable to delete endpoint.'
+      )
+    }
+  }
+
+  const handleCreateEndpoint = async (event) => {
+    event.preventDefault()
+    setEndpointFormError('')
+    setEndpointFormLoading(true)
+
+    try {
+      const response = await api.post('/endpoints', {
+        ...endpointForm,
+        interval: Number(endpointForm.interval),
+      })
+
+      setEndpoints((current) => [response.data.endpoint, ...current])
+      setEndpointModalOpen(false)
+      setEndpointForm({
+        name: '',
+        url: '',
+        method: 'GET',
+        interval: 60,
+        isActive: true,
+      })
+    } catch (error) {
+      setEndpointFormError(
+        error.response?.data?.message || 'Unable to register endpoint.'
+      )
+    } finally {
+      setEndpointFormLoading(false)
+    }
+  }
 
   const handleAuthSubmit = async (event) => {
     event.preventDefault()
@@ -502,7 +683,13 @@ function App() {
               <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-blue-500" />
             </button>
 
-            <button className="flex items-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-500">
+            <button
+              onClick={() => {
+                setEndpointModalOpen(true)
+                setEndpointFormError('')
+              }}
+              className="flex items-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-500"
+            >
               <Plus size={16} />
               <span className="hidden sm:inline">Add endpoint</span>
             </button>
@@ -540,16 +727,16 @@ function App() {
 
             <MetricCard
               title="Monitored endpoints"
-              value="12"
-              change="+2 this week"
+              value={String(endpoints.length)}
+              change="In your workspace"
               icon={Server}
               positive
             />
 
             <MetricCard
               title="Avg. response time"
-              value="164 ms"
-              change="-8.4%"
+              value={averageResponseTime === null ? '—' : `${averageResponseTime} ms`}
+              change={monitoringResults.length ? `${monitoringResults.length} recorded checks` : 'No checks recorded'}
               icon={Zap}
               positive
             />
@@ -570,7 +757,7 @@ function App() {
                 <div>
                   <h3 className="font-semibold text-white">Response time</h3>
                   <p className="mt-1 text-xs text-slate-500">
-                    Average API response time over the last 24 hours
+                    Response times from recorded monitoring checks
                   </p>
                 </div>
 
@@ -625,6 +812,16 @@ function App() {
                     />
                   </AreaChart>
                 </ResponsiveContainer>
+                {!historyLoading && responseData.length === 0 && (
+                  <p className="mt-2 text-center text-xs text-slate-500">
+                    No monitoring history yet. Run a check to see response times here.
+                  </p>
+                )}
+                {historyLoading && (
+                  <p className="mt-2 text-center text-xs text-slate-500">
+                    Loading monitoring history...
+                  </p>
+                )}
               </div>
             </div>
 
@@ -683,28 +880,83 @@ function App() {
                 <thead className="bg-slate-950/40 text-xs uppercase text-slate-500">
                   <tr>
                     <th className="px-5 py-4 font-medium">Endpoint</th>
+                    <th className="px-5 py-4 font-medium">Method</th>
+                    <th className="px-5 py-4 font-medium">Check interval</th>
                     <th className="px-5 py-4 font-medium">Status</th>
-                    <th className="px-5 py-4 font-medium">Uptime</th>
-                    <th className="px-5 py-4 font-medium">Response</th>
                   </tr>
                 </thead>
 
                 <tbody className="divide-y divide-slate-800">
-                  {endpoints.map((endpoint) => (
-                    <tr key={endpoint.name} className="hover:bg-slate-800/40">
-                      <td className="px-5 py-4">
-                        <p className="font-medium text-white">{endpoint.name}</p>
-                        <p className="mt-1 text-xs text-slate-500">{endpoint.url}</p>
+                  {endpointsLoading ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-8 text-center text-sm text-slate-400">
+                        Loading your endpoints...
                       </td>
-
-                      <td className="px-5 py-4">
-                        <StatusBadge status={endpoint.status} />
-                      </td>
-
-                      <td className="px-5 py-4 text-slate-300">{endpoint.uptime}</td>
-                      <td className="px-5 py-4 text-slate-300">{endpoint.response}</td>
                     </tr>
-                  ))}
+                  ) : endpointsError ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-8 text-center text-sm text-rose-400">
+                        {endpointsError}
+                      </td>
+                    </tr>
+                  ) : endpoints.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-8 text-center text-sm text-slate-400">
+                        No endpoints registered yet. Add your first endpoint to get started.
+                      </td>
+                    </tr>
+                  ) : (
+                    endpoints.map((endpoint) => (
+                      <tr key={endpoint._id} className="hover:bg-slate-800/40">
+                        <td className="px-5 py-4">
+                          <p className="font-medium text-white">{endpoint.name}</p>
+                          <p className="mt-1 max-w-xs truncate text-xs text-slate-500">
+                            {endpoint.url}
+                          </p>
+                        </td>
+
+                        <td className="px-5 py-4 text-slate-300">
+                          {endpoint.method}
+                        </td>
+
+                        <td className="px-5 py-4 text-slate-300">
+                          Every {endpoint.interval} seconds
+                        </td>
+
+                        <td className="px-5 py-4">
+                          <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                            endpoint.isActive
+                              ? 'bg-emerald-400/10 text-emerald-400'
+                              : 'bg-slate-700 text-slate-300'
+                          }`}>
+                            {endpoint.isActive ? 'Active' : 'Paused'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCheckNow(endpoint)}
+                            disabled={checkingEndpointId === endpoint._id}
+                            className="ml-3 rounded-md border border-blue-500/30 px-3 py-1.5 text-xs font-medium text-blue-400 hover:bg-blue-500/10 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {checkingEndpointId === endpoint._id ? 'Checking...' : 'Check Now'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleEndpoint(endpoint)}
+                            className="ml-2 rounded-md border border-slate-600 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-700"
+                          >
+                            {endpoint.isActive ? 'Pause' : 'Resume'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteEndpoint(endpoint)}
+                            className="ml-2 rounded-md border border-rose-500/30 px-3 py-1.5 text-xs text-rose-400 hover:bg-rose-500/10"
+                          >
+                            Delete
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -724,6 +976,9 @@ function App() {
               </button>
             </div>
 
+            {checkError && (
+              <p className="px-5 py-3 text-sm text-rose-400">{checkError}</p>
+            )}
             <div className="divide-y divide-slate-800">
               {incidents.map((incident) => (
                 <div key={incident.title} className="flex flex-wrap items-center justify-between gap-3 p-5">
@@ -746,6 +1001,115 @@ function App() {
               ))}
             </div>
           </section>
+
+          {endpointModalOpen && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+              <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+                <div className="mb-5 flex items-center justify-between">
+                  <div>
+                    <h2 className="text-xl font-semibold text-white">Add endpoint</h2>
+                    <p className="mt-1 text-sm text-slate-400">Register an API to your monitoring workspace.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEndpointModalOpen(false)}
+                    className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"
+                    aria-label="Close form"
+                  >
+                    <XCircle size={20} />
+                  </button>
+                </div>
+
+                <form onSubmit={handleCreateEndpoint} className="space-y-4">
+                  <div>
+                    <label className="mb-2 block text-sm text-slate-300">Endpoint name</label>
+                    <input
+                      required
+                      minLength={2}
+                      maxLength={100}
+                      value={endpointForm.name}
+                      onChange={(event) => setEndpointForm({ ...endpointForm, name: event.target.value })}
+                      placeholder="Production API"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-2 block text-sm text-slate-300">API URL</label>
+                    <input
+                      required
+                      type="url"
+                      value={endpointForm.url}
+                      onChange={(event) => setEndpointForm({ ...endpointForm, url: event.target.value })}
+                      placeholder="https://api.example.com/health"
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label className="mb-2 block text-sm text-slate-300">HTTP method</label>
+                      <select
+                        value={endpointForm.method}
+                        onChange={(event) => setEndpointForm({ ...endpointForm, method: event.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-blue-500"
+                      >
+                        {['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].map((method) => (
+                          <option key={method} value={method}>{method}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-2 block text-sm text-slate-300">Interval (seconds)</label>
+                      <input
+                        required
+                        type="number"
+                        min="30"
+                        max="86400"
+                        value={endpointForm.interval}
+                        onChange={(event) => setEndpointForm({ ...endpointForm, interval: event.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-blue-500"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-sm text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={endpointForm.isActive}
+                      onChange={(event) => setEndpointForm({ ...endpointForm, isActive: event.target.checked })}
+                      className="accent-blue-500"
+                    />
+                    Activate this endpoint
+                  </label>
+
+                  {endpointFormError && (
+                    <p role="alert" className="rounded-lg bg-rose-500/10 p-3 text-sm text-rose-300">
+                      {endpointFormError}
+                    </p>
+                  )}
+
+                  <div className="flex justify-end gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setEndpointModalOpen(false)}
+                      className="rounded-lg border border-slate-700 px-4 py-2.5 text-sm text-slate-300 hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={endpointFormLoading}
+                      className="rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-60"
+                    >
+                      {endpointFormLoading ? 'Saving...' : 'Add endpoint'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
 
           <footer className="flex flex-wrap items-center justify-between gap-2 pb-4 text-xs text-slate-600">
             <span>APIWatch · API Monitoring & Reliability Platform</span>

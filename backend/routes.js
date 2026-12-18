@@ -28,6 +28,114 @@ const setAuthCookie = (res, userId) => {
   res.cookie('apiwatch_token', createToken(userId), cookieOptions)
 }
 
+
+/**
+ * @openapi
+ * components:
+ *   schemas:
+ *     AuthUser:
+ *       type: object
+ *       properties:
+ *         id:
+ *           type: string
+ *           example: 6b23882596070155d209103d
+ *         name:
+ *           type: string
+ *           example: Alex Morgan
+ *         email:
+ *           type: string
+ *           format: email
+ *           example: alex@example.com
+ *     RegisterInput:
+ *       type: object
+ *       required: [name, email, password]
+ *       properties:
+ *         name:
+ *           type: string
+ *           minLength: 2
+ *           maxLength: 80
+ *         email:
+ *           type: string
+ *           format: email
+ *         password:
+ *           type: string
+ *           minLength: 8
+ *           maxLength: 72
+ *     LoginInput:
+ *       type: object
+ *       required: [email, password]
+ *       properties:
+ *         email:
+ *           type: string
+ *           format: email
+ *         password:
+ *           type: string
+ *           minLength: 1
+ *           maxLength: 72
+ *
+ * /api/auth/register:
+ *   post:
+ *     summary: Create a new user account
+ *     tags: [Authentication]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             $ref: '#/components/schemas/RegisterInput'
+ *     responses:
+ *       '201':
+ *         description: Account created successfully. Sets an authentication cookie.
+ *       '400':
+ *         description: Invalid registration details
+ *       '409':
+ *         description: Email already registered
+ *       '500':
+ *         description: Unable to create account
+ *
+ * /api/auth/login:
+ *   post:
+ *     summary: Log in to an existing account
+ *     tags: [Authentication]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             $ref: '#/components/schemas/LoginInput'
+ *     responses:
+ *       '200':
+ *         description: Login successful. Sets an authentication cookie.
+ *       '400':
+ *         description: Invalid login details
+ *       '401':
+ *         description: Invalid email or password
+ *       '500':
+ *         description: Unable to log in
+ *
+ * /api/auth/me:
+ *   get:
+ *     summary: Get the currently authenticated user
+ *     tags: [Authentication]
+ *     security:
+ *       - cookieAuth: []
+ *     responses:
+ *       '200':
+ *         description: Current user retrieved successfully
+ *       '401':
+ *         description: Authentication required or user not found
+ *       '500':
+ *         description: Unable to retrieve user
+ *
+ * /api/auth/logout:
+ *   post:
+ *     summary: Log out the current session
+ *     tags: [Authentication]
+ *     responses:
+ *       '200':
+ *         description: Authentication cookie cleared
+ */
+
 // REGISTER
 router.post('/register', async (req, res) => {
   try {

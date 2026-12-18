@@ -6,10 +6,44 @@ import helmet from 'helmet'
 import cookieParser from 'cookie-parser'
 import { rateLimit } from 'express-rate-limit'
 import authRoutes from './routes.js'
+import endpointRoutes from './endpoints.js'
+import swaggerUi from 'swagger-ui-express'
+import swaggerJsdoc from 'swagger-jsdoc'
 
 dotenv.config()
 
 const app = express()
+
+// Swagger / OpenAPI documentation
+const swaggerOptions = {
+  definition: {
+    openapi: '3.0.0',
+    info: {
+      title: 'APIWatch API',
+      version: '1.0.0',
+      description: 'API monitoring and reliability platform API documentation.',
+    },
+    servers: [
+      {
+        url: 'http://localhost:5001',
+        description: 'Local development server',
+      },
+    ],
+    components: {
+      securitySchemes: {
+        cookieAuth: {
+          type: 'apiKey',
+          in: 'cookie',
+          name: 'apiwatch_token',
+          description: 'JWT authentication cookie set after login.',
+        },
+      },
+    },
+  },
+  apis: ['./routes.js', './endpoints.js'],
+}
+
+const swaggerSpecification = swaggerJsdoc(swaggerOptions)
 
 // Security middleware
 app.use(helmet())
@@ -30,6 +64,9 @@ app.use(rateLimit({
   legacyHeaders: false,
 }))
 
+// Interactive API documentation
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpecification))
+
 // API health check
 app.get('/api/health', (req, res) => {
   res.status(200).json({
@@ -45,6 +82,7 @@ app.get('/api/health', (req, res) => {
 
 // Authentication routes
 app.use('/api/auth', authRoutes)
+app.use('/api/endpoints', endpointRoutes)
 
 // Connect MongoDB and start server
 const startServer = async () => {
