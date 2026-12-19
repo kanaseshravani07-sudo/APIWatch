@@ -11,6 +11,7 @@ export const monitorEndpoint = async (endpoint) => {
   let isSuccess = false
   let errorMessage = null
   let dispatcher = null
+  let assertionResults = []
 
   try {
     const { url, addresses } = await validatePublicUrl(endpoint.url)
@@ -53,12 +54,84 @@ export const monitorEndpoint = async (endpoint) => {
     })
 
     statusCode = response.statusCode
-    isSuccess = statusCode >= 200 && statusCode < 300
 
-    await response.body.dump()
+    const expectedStatusCode = endpoint.expectedStatusCode
+    isSuccess = expectedStatusCode != null
+      ? statusCode === expectedStatusCode
+      : statusCode >= 200 && statusCode < 300
 
     if (!isSuccess) {
-      errorMessage = `HTTP status ${statusCode}`
+      errorMessage = expectedStatusCode != null
+        ? `Expected HTTP ${expectedStatusCode}, received ${statusCode}`
+        : `HTTP status ${statusCode}`
+    }
+
+    const assertions = endpoint.jsonAssertions || []
+
+    if (assertions.length > 0) {
+      const MAX_BODY_SIZE = 64 * 1024
+      const chunks = []
+      let bodySize = 0
+      let bodyTooLarge = false
+      const reader = response.body[Symbol.asyncIterator]()
+
+      while (true) {
+        const { value, done } = await reader.next()
+        if (done) break
+
+        bodySize += value.length
+
+        if (bodySize > MAX_BODY_SIZE) {
+          bodyTooLarge = true
+          await reader.return()
+          break
+        }
+
+        chunks.push(value)
+      }
+
+      if (bodyTooLarge) {
+        isSuccess = false
+        errorMessage = 'Response body exceeds the 64 KB assertion limit.'
+      } else {
+        let responseJson
+
+        try {
+          responseJson = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          isSuccess = false
+          errorMessage = 'Response body is not valid JSON.'
+        }
+
+        if (responseJson !== undefined) {
+          for (const assertion of assertions) {
+            const actualValue = assertion.path
+              .split('.')
+              .reduce((value, key) => {
+                if (value === null || value === undefined) return undefined
+                return value[key]
+              }, responseJson)
+
+            const passed =
+              actualValue !== undefined &&
+              JSON.stringify(actualValue) === JSON.stringify(assertion.expectedValue)
+
+            assertionResults.push({
+              path: assertion.path,
+              expectedValue: assertion.expectedValue,
+              actualValue: actualValue === undefined ? null : actualValue,
+              passed,
+            })
+
+            if (!passed) {
+              isSuccess = false
+              errorMessage = `JSON assertion failed for path: ${assertion.path}`
+            }
+          }
+        }
+      }
+    } else {
+      await response.body.dump()
     }
   } catch (error) {
     errorMessage = (error.message || 'Monitoring request failed.').slice(0, 300)
@@ -76,6 +149,7 @@ export const monitorEndpoint = async (endpoint) => {
     responseTime: Math.max(0, Date.now() - startedAt),
     isSuccess,
     errorMessage,
+    assertionResults,
     checkedAt,
   })
 

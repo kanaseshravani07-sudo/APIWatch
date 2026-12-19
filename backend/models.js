@@ -67,6 +67,19 @@ const endpointSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    expectedStatusCode: {
+      type: Number,
+      min: 100,
+      max: 599,
+      default: null,
+    },
+    jsonAssertions: {
+      type: [{
+        path: { type: String, required: true, maxlength: 200 },
+        expectedValue: { type: mongoose.Schema.Types.Mixed },
+      }],
+      default: [],
+    },
   },
   { timestamps: true }
 )
@@ -100,6 +113,16 @@ const monitoringResultSchema = new mongoose.Schema(
     errorMessage: {
       type: String,
       default: null,
+    },
+
+    assertionResults: {
+      type: [{
+        path: String,
+        expectedValue: mongoose.Schema.Types.Mixed,
+        actualValue: mongoose.Schema.Types.Mixed,
+        passed: Boolean,
+      }],
+      default: [],
     },
 
     checkedAt: {

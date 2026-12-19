@@ -30,6 +30,18 @@ const endpointSchema = z.object({
   method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),
   interval: z.number().int().min(30).max(86400).default(60),
   isActive: z.boolean().default(true),
+  expectedStatusCode: z.number().int().min(100).max(599).nullable().optional(),
+  jsonAssertions: z.array(
+    z.object({
+      path: z.string().trim().min(1).max(200),
+      expectedValue: z.union([
+        z.string().max(1000),
+        z.number(),
+        z.boolean(),
+        z.null(),
+      ]),
+    })
+  ).max(10).optional(),
 })
 
 const updateEndpointSchema = endpointSchema.partial().refine(

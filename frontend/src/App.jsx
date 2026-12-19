@@ -122,6 +122,9 @@ function App() {
     method: 'GET',
     interval: 60,
     isActive: true,
+    expectedStatusCode: '',
+    jsonAssertionPath: '',
+    jsonAssertionValue: '',
   })
 
 
@@ -650,9 +653,33 @@ function App() {
     setEndpointFormLoading(true)
 
     try {
+      let expectedValue
+
+      if (endpointForm.jsonAssertionPath.trim()) {
+        try {
+          expectedValue = JSON.parse(endpointForm.jsonAssertionValue)
+        } catch {
+          setEndpointFormError('Enter a valid JSON value, such as "healthy", 200, or true.')
+          setEndpointFormLoading(false)
+          return
+        }
+      }
+
       const response = await api.post('/endpoints', {
-        ...endpointForm,
+        name: endpointForm.name,
+        url: endpointForm.url,
+        method: endpointForm.method,
         interval: Number(endpointForm.interval),
+        isActive: endpointForm.isActive,
+        expectedStatusCode: endpointForm.expectedStatusCode
+          ? Number(endpointForm.expectedStatusCode)
+          : null,
+        jsonAssertions: endpointForm.jsonAssertionPath.trim()
+          ? [{
+              path: endpointForm.jsonAssertionPath.trim(),
+              expectedValue,
+            }]
+          : [],
       })
 
       setEndpoints((current) => [response.data.endpoint, ...current])
@@ -663,6 +690,9 @@ function App() {
         method: 'GET',
         interval: 60,
         isActive: true,
+        expectedStatusCode: '',
+        jsonAssertionPath: '',
+        jsonAssertionValue: '',
       })
     } catch (error) {
       setEndpointFormError(
@@ -1202,6 +1232,32 @@ function App() {
                     Loading monitoring history...
                   </p>
                 )}
+              </div>
+              <div className="mt-5 border-t border-slate-800 pt-4">
+                <h4 className="mb-3 text-sm font-semibold text-white">Recent Synthetic Test Results</h4>
+                <div className="space-y-3">
+                  {monitoringResults.filter((result) => result.assertionResults?.length).slice(-5).reverse().map((result) => (
+                    <div key={result._id || `${result.endpoint}-${result.checkedAt}`} className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="text-xs text-slate-300">{result.endpointName || 'API endpoint'}</span>
+                        <span className={`text-xs font-medium ${result.isSuccess ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {result.isSuccess ? 'Passed' : 'Failed'}
+                        </span>
+                      </div>
+                      {result.assertionResults.map((assertion, index) => (
+                        <div key={`${assertion.path}-${index}`} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-400">{assertion.path} = {JSON.stringify(assertion.expectedValue)}</span>
+                          <span className={assertion.passed ? 'text-emerald-400' : 'text-rose-400'}>
+                            {assertion.passed ? '✓ Match' : `✕ Actual: ${JSON.stringify(assertion.actualValue)}`}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                  {!monitoringResults.some((result) => result.assertionResults?.length) && (
+                    <p className="text-xs text-slate-500">No synthetic assertion results yet. Run a check on an endpoint with JSON assertions.</p>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -1900,6 +1956,44 @@ function App() {
                         onChange={(event) => setEndpointForm({ ...endpointForm, interval: event.target.value })}
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-blue-500"
                       />
+                    </div>
+                  </div>
+
+                  <div className="space-y-3 rounded-xl border border-slate-700 bg-slate-950/50 p-4">
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">Synthetic API Tests</h3>
+                      <p className="mt-1 text-xs text-slate-400">Optional response validation rules.</p>
+                    </div>
+                    <div>
+                      <label className="mb-2 block text-sm text-slate-300">Expected HTTP status code</label>
+                      <input
+                        type="number"
+                        min="100"
+                        max="599"
+                        value={endpointForm.expectedStatusCode}
+                        onChange={(event) => setEndpointForm({ ...endpointForm, expectedStatusCode: event.target.value })}
+                        placeholder="200 (leave empty for any 2xx)"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-2 block text-sm text-slate-300">JSON field path</label>
+                      <input
+                        value={endpointForm.jsonAssertionPath}
+                        onChange={(event) => setEndpointForm({ ...endpointForm, jsonAssertionPath: event.target.value })}
+                        placeholder="data.status"
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-2 block text-sm text-slate-300">Expected JSON value</label>
+                      <input
+                        value={endpointForm.jsonAssertionValue}
+                        onChange={(event) => setEndpointForm({ ...endpointForm, jsonAssertionValue: event.target.value })}
+                        placeholder='"healthy" or 200 or true'
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-sm text-white outline-none focus:border-blue-500"
+                      />
+                      <p className="mt-1 text-xs text-slate-500">Enter a valid JSON value. Example: "healthy", 200, true.</p>
                     </div>
                   </div>
 
