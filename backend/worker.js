@@ -7,12 +7,51 @@ import { monitorEndpoint } from './monitor.js'
 
 dotenv.config()
 
+let worker
+let isShuttingDown = false
+
+const shutdown = async (signal) => {
+  if (isShuttingDown) return
+  isShuttingDown = true
+
+  console.log(`\n${signal} received. Shutting down monitoring worker...`)
+
+  try {
+    if (worker) {
+      await worker.close()
+      console.log('BullMQ worker closed')
+    }
+  } catch (error) {
+    console.error('Worker shutdown error:', error.message)
+    process.exitCode = 1
+  }
+
+  try {
+    if (redisConnection.status !== 'end') {
+      await redisConnection.quit()
+      console.log('Redis connection closed')
+    }
+  } catch (error) {
+    console.error('Redis shutdown error:', error.message)
+    redisConnection.disconnect()
+    process.exitCode = 1
+  }
+
+  try {
+    await mongoose.disconnect()
+    console.log('MongoDB connection closed')
+  } catch (error) {
+    console.error('MongoDB shutdown error:', error.message)
+    process.exitCode = 1
+  }
+}
+
 const startWorker = async () => {
   try {
     await mongoose.connect(process.env.MONGODB_URI)
     console.log('Monitoring worker connected to MongoDB')
 
-    const worker = new Worker(
+    worker = new Worker(
       'apiwatch-monitoring',
       async (job) => {
         const endpoint = await Endpoint.findById(job.data.endpointId)
@@ -48,11 +87,19 @@ const startWorker = async () => {
       console.error(`Monitoring job ${job?.id} failed:`, error.message)
     })
 
+    worker.on('error', (error) => {
+      console.error('BullMQ worker error:', error.message)
+    })
+
     console.log('APIWatch monitoring worker is running')
   } catch (error) {
     console.error('Worker startup failed:', error.message)
-    process.exit(1)
+    process.exitCode = 1
+    await shutdown('Startup failure')
   }
 }
+
+process.once('SIGINT', () => shutdown('SIGINT'))
+process.once('SIGTERM', () => shutdown('SIGTERM'))
 
 startWorker()

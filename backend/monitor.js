@@ -67,71 +67,69 @@ export const monitorEndpoint = async (endpoint) => {
     }
 
     const assertions = endpoint.jsonAssertions || []
+    const MAX_BODY_SIZE = 64 * 1024
+    const chunks = []
+    let bodySize = 0
+    let bodyTooLarge = false
+    const reader = response.body[Symbol.asyncIterator]()
 
-    if (assertions.length > 0) {
-      const MAX_BODY_SIZE = 64 * 1024
-      const chunks = []
-      let bodySize = 0
-      let bodyTooLarge = false
-      const reader = response.body[Symbol.asyncIterator]()
+    // Enforce the response-size limit for every monitoring request.
+    while (true) {
+      const { value, done } = await reader.next()
+      if (done) break
 
-      while (true) {
-        const { value, done } = await reader.next()
-        if (done) break
+      bodySize += value.length
 
-        bodySize += value.length
-
-        if (bodySize > MAX_BODY_SIZE) {
-          bodyTooLarge = true
-          await reader.return()
-          break
-        }
-
-        chunks.push(value)
+      if (bodySize > MAX_BODY_SIZE) {
+        bodyTooLarge = true
+        await reader.return()
+        break
       }
 
-      if (bodyTooLarge) {
+      if (assertions.length > 0) {
+        chunks.push(value)
+      }
+    }
+
+    if (bodyTooLarge) {
+      isSuccess = false
+      errorMessage = 'Response body exceeds the 64 KB monitoring limit.'
+    } else if (assertions.length > 0) {
+      let responseJson
+
+      try {
+        responseJson = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      } catch {
         isSuccess = false
-        errorMessage = 'Response body exceeds the 64 KB assertion limit.'
-      } else {
-        let responseJson
+        errorMessage = 'Response body is not valid JSON.'
+      }
 
-        try {
-          responseJson = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        } catch {
-          isSuccess = false
-          errorMessage = 'Response body is not valid JSON.'
-        }
+      if (responseJson !== undefined) {
+        for (const assertion of assertions) {
+          const actualValue = assertion.path
+            .split('.')
+            .reduce((value, key) => {
+              if (value === null || value === undefined) return undefined
+              return value[key]
+            }, responseJson)
 
-        if (responseJson !== undefined) {
-          for (const assertion of assertions) {
-            const actualValue = assertion.path
-              .split('.')
-              .reduce((value, key) => {
-                if (value === null || value === undefined) return undefined
-                return value[key]
-              }, responseJson)
+          const passed =
+            actualValue !== undefined &&
+            JSON.stringify(actualValue) === JSON.stringify(assertion.expectedValue)
 
-            const passed =
-              actualValue !== undefined &&
-              JSON.stringify(actualValue) === JSON.stringify(assertion.expectedValue)
+          assertionResults.push({
+            path: assertion.path,
+            expectedValue: assertion.expectedValue,
+            actualValue: actualValue === undefined ? null : actualValue,
+            passed,
+          })
 
-            assertionResults.push({
-              path: assertion.path,
-              expectedValue: assertion.expectedValue,
-              actualValue: actualValue === undefined ? null : actualValue,
-              passed,
-            })
-
-            if (!passed) {
-              isSuccess = false
-              errorMessage = `JSON assertion failed for path: ${assertion.path}`
-            }
+          if (!passed) {
+            isSuccess = false
+            errorMessage = `JSON assertion failed for path: ${assertion.path}`
           }
         }
       }
-    } else {
-      await response.body.dump()
     }
   } catch (error) {
     errorMessage = (error.message || 'Monitoring request failed.').slice(0, 300)
@@ -143,13 +141,55 @@ export const monitorEndpoint = async (endpoint) => {
 
   const checkedAt = new Date()
 
+  const responseTime = Math.max(0, Date.now() - startedAt)
+  let baselineResponseTime = null
+  let anomalyDetected = false
+  let anomalyReason = null
+
+  if (isSuccess) {
+    const previousResults = await MonitoringResult.find({
+      endpoint: endpoint._id,
+      isSuccess: true,
+      responseTime: { $gt: 0 },
+    })
+      .sort({ checkedAt: -1 })
+      .limit(20)
+      .select('responseTime')
+      .lean()
+
+    const historicalTimes = previousResults
+      .map((item) => item.responseTime)
+      .sort((a, b) => a - b)
+
+    if (historicalTimes.length >= 5) {
+      const middle = Math.floor(historicalTimes.length / 2)
+
+      baselineResponseTime = historicalTimes.length % 2
+        ? historicalTimes[middle]
+        : (historicalTimes[middle - 1] + historicalTimes[middle]) / 2
+
+      const threshold = Math.max(
+        baselineResponseTime * 2,
+        baselineResponseTime + 250
+      )
+
+      if (responseTime > threshold) {
+        anomalyDetected = true
+        anomalyReason = `Response time (${responseTime} ms) exceeded the anomaly threshold (${Math.round(threshold)} ms).`
+      }
+    }
+  }
+
   const result = await MonitoringResult.create({
     endpoint: endpoint._id,
     statusCode,
-    responseTime: Math.max(0, Date.now() - startedAt),
+    responseTime,
     isSuccess,
     errorMessage,
     assertionResults,
+    anomalyDetected,
+    anomalyReason,
+    baselineResponseTime,
     checkedAt,
   })
 
@@ -189,9 +229,11 @@ export const monitorEndpoint = async (endpoint) => {
         user: endpoint.user,
         endpoint: endpoint._id,
         isSuccess,
-        message: isSuccess
-          ? 'API check passed successfully'
-          : 'API check failed',
+        message: anomalyDetected
+          ? 'Performance anomaly detected'
+          : isSuccess
+            ? 'API check passed successfully'
+            : 'API check failed',
         responseTime: result.responseTime,
         checkedAt,
       })

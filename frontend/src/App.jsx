@@ -21,7 +21,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { io } from 'socket.io-client'
-import api from './api'
+import api, { API_URL } from './api'
 import {
   Area,
   AreaChart,
@@ -92,6 +92,7 @@ function App() {
   const [activePage, setActivePage] = useState('Overview')
   const [incidentFilter, setIncidentFilter] = useState('All')
   const [analyticsRange, setAnalyticsRange] = useState('7d')
+  const [analyticsNow, setAnalyticsNow] = useState(0)
   const [user, setUser] = useState(null)
   const [authChecking, setAuthChecking] = useState(true)
   const [authMode, setAuthMode] = useState('login')
@@ -181,10 +182,7 @@ function App() {
 
   // Load persisted notifications from MongoDB.
   useEffect(() => {
-    if (!user) {
-      setNotifications([])
-      return
-    }
+    if (!user) return
 
     let isMounted = true
 
@@ -210,7 +208,7 @@ function App() {
   useEffect(() => {
     if (!user) return
 
-    const socket = io('http://localhost:5001', {
+    const socket = io(API_URL, {
       withCredentials: true,
       transports: ['websocket'],
     })
@@ -268,10 +266,7 @@ function App() {
 
   // Load the logged-in user's endpoints from MongoDB.
   useEffect(() => {
-    if (!user) {
-      setEndpoints([])
-      return
-    }
+    if (!user) return
 
     let isMounted = true
 
@@ -308,10 +303,7 @@ function App() {
 
   // Automatically refresh monitoring history every 15 seconds.
   useEffect(() => {
-    if (!user || endpoints.length === 0) {
-      setMonitoringResults([])
-      return
-    }
+    if (!user || endpoints.length === 0) return
 
     let isMounted = true
     let isLoading = false
@@ -346,6 +338,7 @@ function App() {
             (a, b) => new Date(a.checkedAt) - new Date(b.checkedAt)
           )
           setMonitoringResults(combined)
+          setAnalyticsNow(Date.now())
         }
       } catch (error) {
         console.error('Unable to refresh monitoring history:', error.message)
@@ -367,10 +360,7 @@ function App() {
 
   // Automatically refresh incidents every 15 seconds.
   useEffect(() => {
-    if (!user) {
-      setIncidents([])
-      return
-    }
+    if (!user) return
 
     let isMounted = true
     let isLoading = false
@@ -420,7 +410,7 @@ function App() {
   const analyticsResults = monitoringResults.filter((result) => {
     const checkedAt = new Date(result.checkedAt).getTime()
     return Number.isFinite(checkedAt) &&
-      checkedAt >= Date.now() - analyticsWindowMs
+      checkedAt >= analyticsNow - analyticsWindowMs
   })
 
   const analyticsResponseData = analyticsResults.map((result) => ({
@@ -442,49 +432,11 @@ function App() {
       )
     : null
 
-  // Calculate response-time percentiles from successful monitoring checks.
-  const successfulResponseTimes = monitoringResults
-    .filter((result) => result.isSuccess && Number.isFinite(result.responseTime))
-    .map((result) => result.responseTime)
-    .sort((a, b) => a - b)
-
   const calculatePercentile = (values, percentile) => {
     if (!values.length) return null
     const index = Math.ceil((percentile / 100) * values.length) - 1
     return Math.round(values[Math.max(0, index)])
   }
-
-  const p50ResponseTime = calculatePercentile(successfulResponseTimes, 50)
-  const p95ResponseTime = calculatePercentile(successfulResponseTimes, 95)
-  const p99ResponseTime = calculatePercentile(successfulResponseTimes, 99)
-  const maximumResponseTime = successfulResponseTimes.length
-    ? Math.round(Math.max(...successfulResponseTimes))
-    : null
-
-  const endpointAnalytics = endpoints.map((endpoint) => {
-    const results = monitoringResults.filter(
-      (result) => String(result.endpoint) === String(endpoint._id)
-    )
-    const successful = results.filter((result) => result.isSuccess)
-    const latencies = successful
-      .filter((result) => Number.isFinite(result.responseTime))
-      .map((result) => result.responseTime)
-      .sort((a, b) => a - b)
-
-    return {
-      ...endpoint,
-      totalChecks: results.length,
-      successfulChecks: successful.length,
-      failedChecks: results.length - successful.length,
-      successRate: results.length
-        ? Math.round((successful.length / results.length) * 100)
-        : null,
-      averageResponseTime: latencies.length
-        ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length)
-        : null,
-      p95ResponseTime: calculatePercentile(latencies, 95),
-    }
-  })
 
   // Date-range-specific Analytics metrics.
   const analyticsSuccessfulResponseTimes = analyticsResults
@@ -741,6 +693,10 @@ function App() {
     try {
       await api.post('/auth/logout')
       setUser(null)
+      setNotifications([])
+      setEndpoints([])
+      setMonitoringResults([])
+      setIncidents([])
       setAuthForm({
         name: '',
         email: '',
@@ -920,7 +876,7 @@ function App() {
           </p>
 
           <nav className="space-y-1">
-            {navigation.map((item, index) => {
+            {navigation.map((item) => {
               const Icon = item.icon
 
               return (
@@ -1256,6 +1212,54 @@ function App() {
                   ))}
                   {!monitoringResults.some((result) => result.assertionResults?.length) && (
                     <p className="text-xs text-slate-500">No synthetic assertion results yet. Run a check on an endpoint with JSON assertions.</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="mt-5 border-t border-slate-800 pt-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <h4 className="text-sm font-semibold text-white">Performance Anomalies</h4>
+                  <span className="rounded-full bg-amber-500/10 px-2 py-1 text-xs text-amber-400">
+                    {monitoringResults.filter((result) => result.anomalyDetected).length} detected
+                  </span>
+                </div>
+
+                <div className="space-y-3">
+                  {monitoringResults
+                    .filter((result) => result.anomalyDetected)
+                    .slice(-5)
+                    .reverse()
+                    .map((result) => (
+                      <div key={result._id || `${result.endpoint}-${result.checkedAt}`} className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-white">
+                            {result.endpointName || 'API endpoint'}
+                          </span>
+                          <span className="text-xs font-semibold text-amber-400">Performance anomaly</span>
+                        </div>
+                        <div className="mt-3 grid grid-cols-2 gap-3">
+                          <div>
+                            <p className="text-xs text-slate-500">Response time</p>
+                            <p className="mt-1 text-sm font-semibold text-white">{result.responseTime} ms</p>
+                          </div>
+                          <div>
+                            <p className="text-xs text-slate-500">Historical baseline</p>
+                            <p className="mt-1 text-sm font-semibold text-white">
+                              {result.baselineResponseTime ?? '—'}{result.baselineResponseTime != null ? ' ms' : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <p className="mt-2 text-xs text-amber-300">{result.anomalyReason || 'Unusual response time detected.'}</p>
+                        <p className="mt-2 text-xs text-slate-500">
+                          {new Date(result.checkedAt).toLocaleString()}
+                        </p>
+                      </div>
+                    ))}
+
+                  {!monitoringResults.some((result) => result.anomalyDetected) && (
+                    <p className="text-xs text-slate-500">
+                      No performance anomalies detected. Anomalies will appear after sufficient monitoring history is available.
+                    </p>
                   )}
                 </div>
               </div>

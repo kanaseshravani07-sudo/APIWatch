@@ -1,4 +1,5 @@
 import express from 'express'
+import { rateLimit } from 'express-rate-limit'
 import mongoose from 'mongoose'
 import { z } from 'zod'
 import { Endpoint, MonitoringResult, Incident, Notification } from './models.js'
@@ -10,6 +11,21 @@ const router = express.Router()
 
 // Every endpoint operation requires authentication.
 router.use(requireAuth)
+
+// Limit manual monitoring checks to protect external request resources.
+const manualCheckRateLimit = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 5,
+  keyGenerator: (req) => req.userId,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  handler: (_req, res) => {
+    return res.status(429).json({
+      success: false,
+      message: 'Manual check limit reached. Please try again in a minute.',
+    })
+  },
+})
 
 // Validation rules for endpoint data.
 const endpointSchema = z.object({
@@ -305,6 +321,8 @@ const updateEndpointSchema = endpointSchema.partial().refine(
 
 // CREATE ENDPOINT
 router.post('/', async (req, res) => {
+  let endpoint
+
   try {
     const validation = endpointSchema.safeParse(req.body)
 
@@ -316,7 +334,7 @@ router.post('/', async (req, res) => {
       })
     }
 
-    const endpoint = await Endpoint.create({
+    endpoint = await Endpoint.create({
       ...validation.data,
       user: req.userId,
     })
@@ -330,6 +348,24 @@ router.post('/', async (req, res) => {
     })
   } catch (error) {
     console.error('Create endpoint error:', error.message)
+
+    if (endpoint) {
+      const endpointId = endpoint._id.toString()
+
+      const cleanupResults = await Promise.allSettled([
+        removeEndpointSchedule(endpointId),
+        Endpoint.deleteOne({
+          _id: endpoint._id,
+          user: req.userId,
+        }),
+      ])
+
+      for (const result of cleanupResults) {
+        if (result.status === 'rejected') {
+          console.error('Endpoint creation rollback error:', result.reason.message)
+        }
+      }
+    }
 
     return res.status(500).json({
       success: false,
@@ -361,7 +397,7 @@ router.get('/', async (req, res) => {
 })
 
 // CHECK AN ENDPOINT NOW
-router.post('/:id/check', async (req, res) => {
+router.post('/:id/check', manualCheckRateLimit, async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({
@@ -564,6 +600,9 @@ router.get('/:id', async (req, res) => {
 
 // UPDATE ENDPOINT
 router.patch('/:id', async (req, res) => {
+  let previousEndpoint
+  let updatedEndpoint
+
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({
@@ -582,34 +621,93 @@ router.patch('/:id', async (req, res) => {
       })
     }
 
-    const endpoint = await Endpoint.findOneAndUpdate(
-      {
-        _id: req.params.id,
-        user: req.userId,
-      },
-      validation.data,
-      {
-        new: true,
-        runValidators: true,
-      }
-    )
+    previousEndpoint = await Endpoint.findOne({
+      _id: req.params.id,
+      user: req.userId,
+    })
 
-    if (!endpoint) {
+    if (!previousEndpoint) {
       return res.status(404).json({
         success: false,
         message: 'Endpoint not found.',
       })
     }
 
-    await scheduleEndpoint(endpoint)
+    const previousVersion = previousEndpoint.__v ?? 0
+
+    updatedEndpoint = await Endpoint.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        user: req.userId,
+        __v: previousVersion,
+      },
+      {
+        $set: validation.data,
+        $inc: { __v: 1 },
+      },
+      {
+        new: true,
+        runValidators: true,
+      }
+    )
+
+    if (!updatedEndpoint) {
+      return res.status(409).json({
+        success: false,
+        message: 'Endpoint was modified by another request. Please refresh and try again.',
+      })
+    }
+
+    await scheduleEndpoint(updatedEndpoint)
 
     return res.status(200).json({
       success: true,
       message: 'Endpoint updated successfully.',
-      endpoint,
+      endpoint: updatedEndpoint,
     })
   } catch (error) {
     console.error('Update endpoint error:', error.message)
+
+    if (previousEndpoint && updatedEndpoint) {
+      const previousValues = {
+        name: previousEndpoint.name,
+        url: previousEndpoint.url,
+        method: previousEndpoint.method,
+        interval: previousEndpoint.interval,
+        isActive: previousEndpoint.isActive,
+        expectedStatusCode: previousEndpoint.expectedStatusCode,
+        jsonAssertions: previousEndpoint.jsonAssertions,
+      }
+
+      try {
+        const restoredEndpoint = await Endpoint.findOneAndUpdate(
+          {
+            _id: updatedEndpoint._id,
+            user: req.userId,
+            __v: updatedEndpoint.__v,
+          },
+          {
+            $set: previousValues,
+            $inc: { __v: 1 },
+          },
+          {
+            new: true,
+            runValidators: true,
+          }
+        )
+
+        if (restoredEndpoint) {
+          await scheduleEndpoint(restoredEndpoint)
+          console.log('Endpoint configuration and schedule restored after update failure.')
+        } else {
+          console.error(
+            'Endpoint rollback skipped: a newer concurrent update was detected.'
+          )
+        }
+      } catch (rollbackError) {
+        console.error('Endpoint update rollback error:', rollbackError.message)
+      }
+    }
 
     return res.status(500).json({
       success: false,
@@ -617,9 +715,11 @@ router.patch('/:id', async (req, res) => {
     })
   }
 })
-
 // DELETE ENDPOINT
 router.delete('/:id', async (req, res) => {
+  let endpoint
+  let scheduleRemoved = false
+
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json({
@@ -628,7 +728,7 @@ router.delete('/:id', async (req, res) => {
       })
     }
 
-    const endpoint = await Endpoint.findOneAndDelete({
+    endpoint = await Endpoint.findOne({
       _id: req.params.id,
       user: req.userId,
     })
@@ -640,7 +740,34 @@ router.delete('/:id', async (req, res) => {
       })
     }
 
-    await removeEndpointSchedule(endpoint._id.toString())
+    const endpointId = endpoint._id.toString()
+
+    await removeEndpointSchedule(endpointId)
+    scheduleRemoved = true
+
+    const deletedEndpoint = await Endpoint.findOneAndDelete({
+      _id: endpointId,
+      user: req.userId,
+      __v: endpoint.__v ?? 0,
+    })
+
+    if (!deletedEndpoint) {
+      const latestEndpoint = await Endpoint.findOne({
+        _id: endpointId,
+        user: req.userId,
+      })
+
+      if (latestEndpoint) {
+        await scheduleEndpoint(latestEndpoint)
+      }
+
+      scheduleRemoved = false
+
+      return res.status(409).json({
+        success: false,
+        message: 'Endpoint changed during deletion. Please refresh and try again.',
+      })
+    }
 
     return res.status(200).json({
       success: true,
@@ -648,6 +775,24 @@ router.delete('/:id', async (req, res) => {
     })
   } catch (error) {
     console.error('Delete endpoint error:', error.message)
+
+    if (endpoint && scheduleRemoved) {
+      try {
+        const latestEndpoint = await Endpoint.findOne({
+          _id: endpoint._id,
+          user: req.userId,
+        })
+
+        if (latestEndpoint) {
+          await scheduleEndpoint(latestEndpoint)
+          console.log('Endpoint schedule restored after deletion failure.')
+        } else {
+          await removeEndpointSchedule(endpoint._id.toString())
+        }
+      } catch (rollbackError) {
+        console.error('Endpoint deletion rollback error:', rollbackError.message)
+      }
+    }
 
     return res.status(500).json({
       success: false,

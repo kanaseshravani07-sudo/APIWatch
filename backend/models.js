@@ -125,6 +125,23 @@ const monitoringResultSchema = new mongoose.Schema(
       default: [],
     },
 
+    anomalyDetected: {
+      type: Boolean,
+      default: false,
+    },
+
+    anomalyReason: {
+      type: String,
+      default: null,
+      maxlength: 300,
+    },
+
+    baselineResponseTime: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+
     checkedAt: {
       type: Date,
       default: Date.now,
