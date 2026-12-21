@@ -266,17 +266,28 @@ const startServer = async () => {
     await mongoose.connect(process.env.MONGODB_URI)
     console.log('MongoDB connected successfully')
 
-    await monitoringSubscriber.subscribe('apiwatch:monitoring-events')
-    console.log('Redis monitoring subscriber connected')
-
-    const activeEndpoints = await Endpoint.find({ isActive: true })
-    await Promise.all(activeEndpoints.map(scheduleEndpoint))
-    console.log(`Restored schedules for ${activeEndpoints.length} active endpoints`)
-
     const PORT = process.env.PORT || 5001
 
     httpServer.listen(PORT, () => {
       console.log(`APIWatch server running on port ${PORT}`)
+
+      monitoringSubscriber
+        .subscribe('apiwatch:monitoring-events')
+        .then(() => {
+          console.log('Redis monitoring subscriber connected')
+        })
+        .catch((error) => {
+          console.error('Redis subscription initialization failed:', error.message)
+        })
+
+      Endpoint.find({ isActive: true })
+        .then(async (activeEndpoints) => {
+          await Promise.all(activeEndpoints.map(scheduleEndpoint))
+          console.log(`Restored schedules for ${activeEndpoints.length} active endpoints`)
+        })
+        .catch((error) => {
+          console.error('Failed to restore monitoring schedules:', error.message)
+        })
     })
   } catch (error) {
     console.error('Server startup failed:', error.message)
