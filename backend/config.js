@@ -1,6 +1,5 @@
 import Redis from 'ioredis'
 import dotenv from 'dotenv'
-
 dotenv.config()
 
 export const redisConnection = new Redis(
@@ -11,7 +10,7 @@ export const redisConnection = new Redis(
 )
 
 redisConnection.on('connect', () => {
-  console.log('Redis connected successfully')
+  console.log('Redis connected done successfully')
 })
 
 redisConnection.on('error', (error) => {
