@@ -281,6 +281,23 @@ router.get('/me', requireAuth, async (req, res) => {
   }
 })
 
+// SHORT-LIVED SOCKET TOKEN
+router.post('/socket-token', requireAuth, (req, res) => {
+  const token = jwt.sign(
+    {
+      userId: req.userId.toString(),
+      purpose: 'socket',
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: '60s' }
+  )
+
+  return res.status(200).json({
+    success: true,
+    token,
+  })
+})
+
 // LOGOUT
 router.post('/logout', (req, res) => {
   res.clearCookie('apiwatch_token', {

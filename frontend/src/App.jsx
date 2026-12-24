@@ -208,9 +208,21 @@ function App() {
   useEffect(() => {
     if (!user) return
 
+    let isCancelled = false
+
     const socket = io(API_URL, {
-      withCredentials: true,
+      auth: (callback) => {
+        api.post('/auth/socket-token')
+          .then((response) => {
+            callback({ token: response.data.token })
+          })
+          .catch((error) => {
+            console.error('Unable to obtain socket token:', error.message)
+            callback({})
+          })
+      },
       transports: ['websocket'],
+      autoConnect: false,
     })
 
     socket.on('connect', () => {
@@ -259,7 +271,10 @@ function App() {
       }
     })
 
+    if (!isCancelled) socket.connect()
+
     return () => {
+      isCancelled = true
       socket.disconnect()
     }
   }, [user, endpoints])

@@ -30,23 +30,22 @@ const io = new SocketIOServer(httpServer, {
 
 io.use((socket, next) => {
   try {
-    cookieParser()(socket.request, {}, (error) => {
-      if (error) return next(new Error('Invalid authentication cookie'))
+    const token = socket.handshake.auth?.token
 
-      const token = socket.request.cookies?.apiwatch_token
+    if (!token) {
+      return next(new Error('Socket authentication required'))
+    }
 
-      if (!token) return next(new Error('Authentication required'))
+    const decoded = jwt.verify(token, process.env.JWT_SECRET)
 
-      try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET)
-        socket.data.userId = decoded.userId
-        next()
-      } catch {
-        next(new Error('Invalid or expired session'))
-      }
-    })
+    if (decoded.purpose !== 'socket' || !decoded.userId) {
+      return next(new Error('Invalid socket token'))
+    }
+
+    socket.data.userId = decoded.userId
+    next()
   } catch {
-    next(new Error('Invalid or expired session'))
+    next(new Error('Invalid or expired socket token'))
   }
 })
 
